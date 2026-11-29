@@ -9,9 +9,9 @@ import type {
   SessionInfo,
   SessionPayload,
   SessionUser,
-} from './types';
-import { seal, unseal } from './session/seal';
-import { buildCookieOptions } from './session/cookie';
+} from './types.js';
+import { seal, unseal } from './session/seal.js';
+import { buildCookieOptions } from './session/cookie.js';
 
 // Equalize attempt() timing between user-found and user-missing paths by always
 // running hash.verify(). The dummy hash is cached per HashInstance so repeated

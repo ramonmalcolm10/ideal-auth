@@ -1,5 +1,5 @@
 import { createHash as nodeCryptoHash } from 'node:crypto';
-import type { HashInstance, HashConfig } from '../types';
+import type { HashInstance, HashConfig } from '../types.js';
 
 const DEFAULT_ROUNDS = 12;
 const BCRYPT_MAX_BYTES = 72;

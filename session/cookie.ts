@@ -1,4 +1,4 @@
-import type { CookieOptions, ConfigurableCookieOptions } from '../types';
+import type { CookieOptions, ConfigurableCookieOptions } from '../types.js';
 
 export function buildCookieOptions(
   maxAge: number | undefined,

@@ -1,6 +1,6 @@
-import { generateToken } from '../crypto/token';
-import { signData, verifySignature } from '../crypto/hmac';
-import type { TokenVerifierConfig, TokenVerifierInstance } from '../types';
+import { generateToken } from '../crypto/token.js';
+import { signData, verifySignature } from '../crypto/hmac.js';
+import type { TokenVerifierConfig, TokenVerifierInstance } from '../types.js';
 
 const DEFAULT_EXPIRY_MS = 60 * 60 * 1000; // 1 hour
 

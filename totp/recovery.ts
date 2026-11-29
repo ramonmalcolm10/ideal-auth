@@ -1,5 +1,5 @@
-import { generateToken } from '../crypto/token';
-import type { HashInstance, RecoveryCodeResult } from '../types';
+import { generateToken } from '../crypto/token.js';
+import type { HashInstance, RecoveryCodeResult } from '../types.js';
 
 export async function generateRecoveryCodes(
   hashInstance: HashInstance,

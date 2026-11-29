@@ -1,5 +1,5 @@
 import { sealData, unsealData } from 'iron-session';
-import type { SessionPayload } from '../types';
+import type { SessionPayload } from '../types.js';
 
 export async function seal(
   payload: SessionPayload,
