@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { timingSafeEqual } from '../crypto/timing-safe';
-import { base32Encode, base32Decode } from './base32';
-import type { TOTPConfig, TOTPInstance } from '../types';
+import { timingSafeEqual } from '../crypto/timing-safe.js';
+import { base32Encode, base32Decode } from './base32.js';
+import type { TOTPConfig, TOTPInstance } from '../types.js';
 
 function generate(secret: string, digits: number, period: number, counter?: number): string {
   const time = counter ?? Math.floor(Date.now() / 1000 / period);

@@ -24,3 +24,13 @@ jobs:
 
       - name: Test
         run: bun test
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      # Bun resolves extensionless imports; plain Node ESM does not.
+      - name: Smoke-test build on plain Node
+        run: |
+          node --input-type=module -e "await import('./dist/index.js')"
+          node dist/bin/ideal-auth.js > /dev/null

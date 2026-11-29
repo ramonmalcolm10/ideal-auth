@@ -1,5 +1,5 @@
-import type { RateLimiterConfig, RateLimitResult } from '../types';
-import { MemoryRateLimitStore } from './memory-store';
+import type { RateLimiterConfig, RateLimitResult } from '../types.js';
+import { MemoryRateLimitStore } from './memory-store.js';
 
 export function createRateLimiter(config: RateLimiterConfig) {
   const store = config.store ?? new MemoryRateLimitStore();

@@ -1,5 +1,5 @@
-import type { AnyUser, AuthInstance, AuthConfig, AuthFactoryOptions } from './types';
-import { createAuthInstance } from './auth-instance';
+import type { AnyUser, AuthInstance, AuthConfig, AuthFactoryOptions } from './types.js';
+import { createAuthInstance } from './auth-instance.js';
 
 const SESSION_DEFAULTS = {
   cookieName: 'ideal_session',

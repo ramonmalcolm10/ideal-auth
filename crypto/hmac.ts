@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { timingSafeEqual } from './timing-safe';
+import { timingSafeEqual } from './timing-safe.js';
 
 export function signData(data: string, secret: string): string {
   if (!secret) throw new Error('secret must not be empty');
