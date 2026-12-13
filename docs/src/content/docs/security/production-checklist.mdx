@@ -165,8 +165,12 @@ Review every item on this list before deploying an application that uses ideal-a
   const decryptedSecret = await decrypt(user.totpSecret, process.env.TOTP_ENCRYPTION_KEY!);
   const { valid, counter } = totp.verify(code, decryptedSecret, user.totpLastUsedCounter);
   if (valid) {
-    // Persist the matched counter for replay protection
-    await db.user.update({ where: { id: userId }, data: { totpLastUsedCounter: counter } });
+    // Spend the matched counter with a conditional update (replay protection)
+    const { count } = await db.user.updateMany({
+      where: { id: userId, OR: [{ totpLastUsedCounter: null }, { totpLastUsedCounter: { lt: counter! } }] },
+      data: { totpLastUsedCounter: counter },
+    });
+    if (count === 0) throw new Error('Code already used');
   }
   ```
 
@@ -174,7 +178,7 @@ Review every item on this list before deploying an application that uses ideal-a
 
 - [ ] **2FA status is verified server-side, not in cookies alone.** Do not store `has2FA: true` in the session cookie and trust it. Always check the database for the user's 2FA status when performing sensitive operations.
 
-- [ ] **TOTP replay protection is wired up.** A TOTP code is valid for the current time window (default: 30 seconds) plus the configured window tolerance (default: 1 step = 30 seconds on each side). `verify()` has built-in replay protection: codes at or before the `lastUsedCounter` you pass in are rejected. Persist the returned `counter` (a `totp_last_used_counter` column) after every successful verification and pass it back on the next call.
+- [ ] **TOTP replay protection is wired up.** A TOTP code is valid for the current time window (default: 30 seconds) plus the configured window tolerance (default: 1 step = 30 seconds on each side). `verify()` has built-in replay protection: codes at or before the `lastUsedCounter` you pass in are rejected. Persist the returned `counter` (a `totp_last_used_counter` column) after every successful verification and pass it back on the next call. RFC 6238 requires this: a verifier must not accept the same code twice. Write the counter with a conditional update (`WHERE totp_last_used_counter IS NULL OR totp_last_used_counter < :counter`), so two concurrent requests with the same code can't both succeed. See [Replay protection](/guides/two-factor-auth/#replay-protection).
 
 ---
 

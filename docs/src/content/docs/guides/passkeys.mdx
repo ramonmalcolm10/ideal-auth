@@ -739,6 +739,56 @@ if (verification.authenticationInfo.userVerified) {
 
 ---
 
+## Hardware security keys (YubiKey)
+
+A YubiKey, Google Titan or Feitian key is a FIDO2 authenticator, so the code above already supports it. During registration and login the browser offers "Use a security key" next to the phone and password-manager options. A few details differ from passkeys stored on a phone or in a password manager.
+
+### Add a "Security key" button
+
+To send users straight to the security-key prompt, set `preferredAuthenticatorType` when generating registration options:
+
+```ts
+const options = await generateRegistrationOptions({
+  rpName,
+  rpID,
+  userName: user.email,
+  excludeCredentials: userPasskeys.map((p) => ({ id: p.id, transports: p.transports })),
+  preferredAuthenticatorType: 'securityKey', // hints the browser toward a USB/NFC key
+  authenticatorSelection: {
+    residentKey: 'preferred',
+    userVerification: 'required', // the key asks for its PIN (or fingerprint on Bio models)
+  },
+});
+```
+
+It's a hint, not a restriction. The browser may still let the user pick another authenticator.
+
+### Keys have limited storage
+
+With `residentKey: 'preferred'` or `'required'`, the key stores a *discoverable* credential, so the user can sign in without typing a username. Keys hold only a limited number of these. A YubiKey 5 holds 25 on firmware before 5.7, and 100 on 5.7 and later. A user who fills their key can't add more accounts to it.
+
+If you use the key only as a second step after the password, set `residentKey: 'discouraged'`. The key then stores nothing and has no limit. The trade-off is that you must know who the user is before asking for the key: pass their credentials in `allowCredentials` when generating authentication options.
+
+### Keys aren't synced: ask for a spare
+
+A passkey in iCloud Keychain, Google Password Manager or 1Password is copied to the user's other devices. A hardware key is not: lose the key and the credential is gone. Registration tells you which kind you got. A hardware key has `credentialDeviceType: 'singleDevice'` and `credentialBackedUp: false`, both of which the schema above stores as `deviceType` and `backedUp`.
+
+Use that to prompt users who register a hardware key to register a second one, or to keep another sign-in method. Otherwise, losing the key means going through account recovery.
+
+### Naming keys
+
+Let users name each key when they register it ("Blue YubiKey", "Backup key"), and show the name in [passkey management](#passkey-management). `registrationInfo.aaguid` identifies the authenticator model, and the community [passkey-authenticator-aaguids](https://github.com/passkeydeveloper/passkey-authenticator-aaguids) list maps it to a name. Some browsers send an all-zero AAGUID when `attestationType` is `'none'`, so fall back to the user's name for the key.
+
+### Restricting which keys are allowed
+
+Most apps should accept any key. If you must allow only certified models, for example for staff accounts in a regulated business, request `attestationType: 'direct'`. Then check the attestation against the [FIDO Metadata Service](https://fidoalliance.org/metadata/). Users get an extra browser prompt, and it adds maintenance, so do it only when a policy requires it.
+
+<Aside type="tip">
+  Hardware keys are the strongest option for [confirming sensitive actions](/guides/confirm-sensitive-actions/) and for admin accounts. They can't be phished, and the credential can't be copied off the key.
+</Aside>
+
+---
+
 ## Security considerations
 
 - **Challenge expiry:** Challenges should expire within 5 minutes. Store them in a short-lived httpOnly cookie or server-side session — never in the URL or client-side storage.
