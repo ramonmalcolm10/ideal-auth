@@ -66,7 +66,7 @@ const auth = createAuth({
 | `session` | `object` | See below | Session configuration (cookie name, TTL, cookie options). |
 | `resolveUser` | `(id: string) => Promise<TUser \| null \| undefined>` | — | Looks up a user by ID. Called when rehydrating a session from an encrypted cookie. **Required** unless `sessionFields` is provided. The return type defines what `user()` exposes — only select safe fields (no password). |
 | `sessionFields` | `(keyof TUser & string)[]` | — | Fields from the user object to store in the session cookie. When provided, `user()` returns only `id` + the declared fields. **Required** unless `resolveUser` is provided. Cannot be used together with `resolveUser`. |
-| `resolveUserByCredentials` | `(credentials) => Promise<AnyUser \| null \| undefined>` | `undefined` | Looks up a user by credentials (with the password field stripped). Used by `attempt()` in the Laravel-style flow. Can return any shape — only needs `id` + the `passwordField` for verification. Does not need to match `TUser`. |
+| `resolveUserByCredentials` | `(credentials) => Promise<AnyUser \| null \| undefined>` | `undefined` | Looks up a user by credentials (with the password field stripped). Used by `attempt()` in automatic mode. Can return any shape — only needs `id` + the `passwordField` for verification. Does not need to match `TUser`. |
 | `hash` | `HashInstance` | `undefined` | A `createHash()` instance. Required if using `resolveUserByCredentials` with `attempt()`. |
 | `credentialKey` | `string` | `'password'` | The key in the credentials object that holds the plaintext password. `attempt()` strips this key before passing credentials to `resolveUserByCredentials`. |
 | `passwordField` | `string` | `'password'` | The field on the user object that holds the stored bcrypt hash. Used by `attempt()` to verify the password. |
@@ -90,7 +90,7 @@ All three methods can be synchronous or asynchronous.
 
 There are two ways to configure `attempt()`:
 
-**Laravel-style (recommended):** Provide `hash`, `resolveUserByCredentials`, and optionally `credentialKey` and `passwordField`. The `attempt()` method will strip the password from credentials, look up the user, and verify the hash automatically.
+**Automatic (recommended):** Provide `hash`, `resolveUserByCredentials`, and optionally `credentialKey` and `passwordField`. The `attempt()` method will strip the password from credentials, look up the user, and verify the hash automatically.
 
 ```ts
 const auth = createAuth({
@@ -105,7 +105,7 @@ const auth = createAuth({
 // Usage: auth().attempt({ email, password })
 ```
 
-**Escape hatch:** Provide `attemptUser` for complete control. This takes precedence over the Laravel-style config.
+**Escape hatch:** Provide `attemptUser` for complete control. This takes precedence over the automatic config.
 
 ```ts
 const auth = createAuth({
@@ -336,7 +336,7 @@ if (await session.check()) {
 
 ## Password hashing
 
-Password hashing is **only needed when you verify credentials yourself** — specifically when using `attempt()` with the Laravel-style `hash` + `resolveUserByCredentials` flow. You do **not** need a `HashInstance` or `bcryptjs` if you:
+Password hashing is **only needed when you verify credentials yourself** — specifically when using `attempt()` in automatic mode (`hash` + `resolveUserByCredentials`). You do **not** need a `HashInstance` or `bcryptjs` if you:
 
 - Use `attemptUser` (the escape hatch) — you handle verification in the callback
 - Use `login(user)` directly — user is already authenticated (e.g., via OAuth, cross-domain transfer token, or an external API)

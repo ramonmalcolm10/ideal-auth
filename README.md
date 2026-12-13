@@ -195,7 +195,7 @@ Notes:
 
 #### `attempt()` — Two Modes
 
-**Laravel-style (recommended):** Provide `hash` and `resolveUserByCredentials` in config. `attempt()` strips the credential key (default `password`) from the credentials, looks up the user with the remaining fields, and calls `hash.verify()` against the stored hash automatically.
+**Automatic (recommended):** Provide `hash` and `resolveUserByCredentials` in config. `attempt()` strips the credential key (default `password`) from the credentials, looks up the user with the remaining fields, and calls `hash.verify()` against the stored hash automatically.
 
 ```typescript
 const auth = createAuth({
@@ -212,7 +212,7 @@ await session.attempt({ email, password }); // password verified internally
 
 > **Timing note:** `attempt()` runs `hash.verify()` against a cached dummy hash when the user is not found, so the user-exists and user-missing paths take roughly the same time. For full protection against user enumeration, ensure your `resolveUserByCredentials` lookup is not catastrophically slower for non-existent users (e.g. use an indexed column).
 
-**Manual (escape hatch):** Provide `attemptUser` for full control over lookup and verification. Takes precedence over the Laravel-style config if both are provided.
+**Manual (escape hatch):** Provide `attemptUser` for full control over lookup and verification. Takes precedence over the automatic config if both are provided.
 
 ```typescript
 const auth = createAuth({

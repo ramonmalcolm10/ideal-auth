@@ -91,7 +91,7 @@ resolveUser: async (id) => {
 
 ### resolveUserByCredentials
 
-Used by `attempt()` in [Laravel-style mode](#laravel-style-mode) to look up a user by the non-password fields of the credentials object. The `credentialKey` field (default `'password'`) is stripped before the object is passed to this function.
+Used by `attempt()` in [automatic mode](#automatic-mode) to look up a user by the non-password fields of the credentials object. The `credentialKey` field (default `'password'`) is stripped before the object is passed to this function.
 
 This callback can return any user shape — it does not need to match `TUser`. It only needs to include the `id` field and the password hash field (default `'password'`). The returned object is used internally for hash verification and then the password field is stripped from the cache.
 
@@ -106,7 +106,7 @@ resolveUserByCredentials: async (credentials) => {
 
 ### hash
 
-A [`HashInstance`](/ideal-auth/api/create-hash/) created by `createHash()`. Required for the Laravel-style `attempt()` mode.
+A [`HashInstance`](/ideal-auth/api/create-hash/) created by `createHash()`. Required for the automatic `attempt()` mode.
 
 ### credentialKey
 
@@ -118,7 +118,7 @@ The property name on the user object that stores the hashed password. Defaults t
 
 ### attemptUser
 
-A function for [manual mode](#manual-mode) that receives the full credentials object and returns a user if authentication succeeds. Takes precedence over the Laravel-style flow if both are configured.
+A function for [manual mode](#manual-mode) that receives the full credentials object and returns a user if authentication succeeds. Takes precedence over automatic mode if both are configured.
 
 ---
 
@@ -417,7 +417,7 @@ function createCookieBridge(req, res) {
 
 The `attempt()` method supports two modes for resolving and verifying users.
 
-### Laravel-style mode
+### Automatic mode
 
 Provide `hash` and `resolveUserByCredentials` in the config. When `attempt()` is called:
 
@@ -453,7 +453,7 @@ const success = await auth().attempt({
 
 ### Manual mode
 
-Provide `attemptUser` for full control over credential resolution and password verification. This takes precedence over the Laravel-style flow if both are configured.
+Provide `attemptUser` for full control over credential resolution and password verification. This takes precedence over automatic mode if both are configured.
 
 ```typescript
 import { createAuth, createHash } from 'ideal-auth';
