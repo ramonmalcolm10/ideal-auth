@@ -1,0 +1,362 @@
+---
+title: Approving Actions with a Passkey
+description: Have the user approve one specific action, such as deleting a database or creating an API token, with a passkey whose signature covers exactly that action. Single-use, with a stored proof you can check later.
+---
+
+[Confirming sensitive actions](/guides/confirm-sensitive-actions/) asks "is this still the account owner?" and then allows sensitive actions for a few minutes. That's the right default.
+
+Some actions deserve more: deleting a production database, creating a token with full access, sending a payout. For those, you can have the user approve **that exact action**. The server builds a passkey challenge from the action's details, so the signature covers them. The approval:
+
+- works for one action only, and only once;
+- can't be reused for a different action, even a moment later;
+- expires after a few minutes;
+- leaves a signed record you can verify again later, to show who approved what.
+
+This works in the browser with passkeys the user already has. No app to install, no SMS, no third-party service.
+
+## When to use which
+
+| | `auth().confirm()` | Action approval |
+|---|---|---|
+| Covers | Any sensitive action for 15 minutes | One action, once |
+| User sees | "Confirm it's you" | "Delete database **prod-db** and all its data" |
+| Proof afterwards | The session said it was confirmed | A signature over the action you can verify again |
+| Methods | Passkey, 2FA, password, email code | Passkey only |
+| Use for | Changing email or password, managing 2FA, settings | Irreversible or high-value actions |
+
+The two combine well: keep `requireRecentAuth()` on the settings pages and require an action approval on the few actions you can't undo.
+
+<Aside type="note">
+This guide assumes you already have [passkeys](/guides/passkeys/) set up: a `passkeys` table, `rpID`, `origin`, and `@simplewebauthn/server` and `@simplewebauthn/browser`. The examples are tested with SimpleWebAuthn 14.
+</Aside>
+
+## How it works
+
+1. The client asks the server to approve an action, for example `{ type: 'database.delete', params: { databaseId } }`.
+2. The server checks that the user may do it, then builds the full action from its own data and stores it as a pending approval with a random nonce and an expiry.
+3. The server hashes the approval id, nonce and action into the passkey challenge, and returns the challenge with a short summary for the dialog.
+4. The client shows the summary. The user approves with Face ID, Touch ID, Windows Hello or a security key.
+5. The server rebuilds the challenge from the stored approval, verifies the signature against the user's passkey, marks the approval used, and performs the action.
+
+A WebAuthn signature covers the challenge, so a signature made for "delete prod-db" fails verification for anything else.
+
+## Database schema
+
+```sql
+CREATE TABLE action_approvals (
+  id                  TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  user_id             TEXT NOT NULL REFERENCES users(id),
+  action              TEXT NOT NULL,              -- canonical JSON of the action
+  summary             TEXT NOT NULL,              -- what the user was shown
+  nonce               TEXT NOT NULL,
+  expires_at          TIMESTAMP WITH TIME ZONE NOT NULL,
+  approved_at         TIMESTAMP WITH TIME ZONE,   -- set once, when approved
+  credential_id       TEXT,                       -- passkey that approved it
+  authenticator_data  TEXT,                       -- stored to re-verify later
+  client_data_json    TEXT,
+  signature           TEXT,
+  created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_action_approvals_user_id ON action_approvals (user_id);
+```
+
+Keep approved rows as your audit trail. Delete unapproved rows a day after they expire.
+
+## Building the challenge
+
+Two helpers turn an action into a challenge.
+
+`canonicalJSON` writes an object with its keys sorted, so the same action always produces the same bytes. `challengeFor` hashes the approval's id, its nonce and the action, with a prefix so the hash can't be confused with any other use of SHA-256 in your app.
+
+```ts title="lib/approvals.ts"
+import { createHash } from 'node:crypto';
+
+export function canonicalJSON(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJSON).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJSON(obj[k])}`).join(',')}}`;
+  }
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    // Floats can serialize differently. Send amounts as strings or minor units.
+    throw new Error('Use strings for decimals and large numbers in actions');
+  }
+  return JSON.stringify(value);
+}
+
+export function challengeFor(approval: { id: string; nonce: string; action: string }) {
+  return createHash('sha256')
+    .update(`ideal-auth-approval:v1\n${approval.id}\n${approval.nonce}\n${approval.action}`)
+    .digest();
+}
+```
+
+The id and nonce make every challenge unique, even when the same user approves the same action twice.
+
+## Defining actions
+
+Each action type has two functions:
+
+- `build` checks permission and builds the full action **from your database**, plus the sentence the user will see. Never trust names, amounts or ids for display from the client: an attacker who controls the request could show "delete test-db" while the action deletes prod-db.
+- `perform` does the work. It checks permission again, because the user's role may have changed since the approval was created.
+
+```ts title="lib/approvals.ts"
+type Action = { type: string; [key: string]: unknown };
+
+type ActionHandler = {
+  build(userId: string, params: any): Promise<{ action: Action; summary: string } | null>;
+  perform(userId: string, action: any): Promise<void>;
+};
+
+export const actions: Record<string, ActionHandler> = {
+  'database.delete': {
+    async build(userId, params: { databaseId: string }) {
+      const database = await db.database.findUnique({ where: { id: params.databaseId } });
+      if (!database || !(await canManage(userId, database.projectId))) return null;
+      return {
+        action: {
+          type: 'database.delete',
+          databaseId: database.id,
+          name: database.name,
+          projectId: database.projectId,
+        },
+        summary: `Delete database "${database.name}" and all its data`,
+      };
+    },
+    async perform(userId, action: { databaseId: string; projectId: string }) {
+      if (!(await canManage(userId, action.projectId))) throw new Error('Forbidden');
+      await deleteDatabase(action.databaseId);
+    },
+  },
+};
+```
+
+Put everything the user is agreeing to in the action: for a payout, the amount (as a string), the currency and the destination account. If it isn't in the action, the signature doesn't cover it.
+
+## Creating an approval
+
+```ts title="POST /api/approvals"
+import { randomBytes } from 'node:crypto';
+import { generateAuthenticationOptions } from '@simplewebauthn/server';
+import { auth } from '@/lib/auth';
+import { rpID } from '@/lib/webauthn';
+import { actions, canonicalJSON, challengeFor } from '@/lib/approvals';
+
+const APPROVAL_TTL_MS = 5 * 60 * 1000;
+
+export async function createApproval(req, res) {
+  const userId = await auth().id();
+  if (!userId) return res.status(401).json({ error: 'unauthenticated' });
+
+  const handler = actions[req.body.type];
+  if (!handler) return res.status(400).json({ error: 'unknown_action' });
+
+  const built = await handler.build(userId, req.body.params ?? {});
+  if (!built) return res.status(403).json({ error: 'forbidden' });
+
+  const passkeys = await db.passkey.findMany({ where: { userId } });
+  if (passkeys.length === 0) return res.status(400).json({ error: 'passkey_required' });
+
+  const approval = await db.actionApproval.create({
+    data: {
+      userId,
+      action: canonicalJSON(built.action),
+      summary: built.summary,
+      nonce: randomBytes(16).toString('base64url'),
+      expiresAt: new Date(Date.now() + APPROVAL_TTL_MS),
+    },
+  });
+
+  const options = await generateAuthenticationOptions({
+    rpID,
+    challenge: challengeFor(approval),
+    userVerification: 'required',
+    allowCredentials: passkeys.map((p) => ({ id: p.id, transports: p.transports })),
+  });
+
+  return res.json({ approvalId: approval.id, summary: built.summary, options });
+}
+```
+
+`userVerification: 'required'` makes the device ask for a fingerprint, face or PIN, not just a tap. `allowCredentials` limits it to this user's passkeys.
+
+## Approving and performing
+
+```ts title="POST /api/approvals/:id/approve"
+import { verifyAuthenticationResponse } from '@simplewebauthn/server';
+import { auth } from '@/lib/auth';
+import { rpID, origin } from '@/lib/webauthn';
+import { approvalLimiter } from '@/lib/rate-limit'; // createRateLimiter({ maxAttempts: 5, windowMs: 15 * 60 * 1000 })
+import { actions, challengeFor } from '@/lib/approvals';
+
+export async function approve(req, res) {
+  const userId = await auth().id();
+  if (!userId) return res.status(401).json({ error: 'unauthenticated' });
+
+  const limit = await approvalLimiter.attempt(`approval:${userId}`);
+  if (!limit.allowed) return res.status(429).json({ error: 'too_many_attempts' });
+
+  const approval = await db.actionApproval.findUnique({ where: { id: req.params.id } });
+  if (!approval || approval.userId !== userId) return res.status(404).json({ error: 'not_found' });
+  if (approval.approvedAt) return res.status(409).json({ error: 'already_used' });
+  if (approval.expiresAt <= new Date()) return res.status(410).json({ error: 'expired' });
+
+  // Must be one of this user's passkeys, not just any registered passkey.
+  const passkey = await db.passkey.findUnique({ where: { id: req.body.id } });
+  if (!passkey || passkey.userId !== userId) {
+    return res.status(400).json({ error: 'passkey_not_recognized' });
+  }
+
+  let verification;
+  try {
+    verification = await verifyAuthenticationResponse({
+      response: req.body,
+      // Rebuilt from the stored approval, never taken from the request.
+      expectedChallenge: challengeFor(approval).toString('base64url'),
+      expectedOrigin: origin,
+      expectedRPID: rpID,
+      requireUserVerification: true,
+      credential: {
+        id: passkey.id,
+        publicKey: new Uint8Array(Buffer.from(passkey.publicKey, 'base64url')),
+        counter: passkey.counter,
+        transports: passkey.transports,
+      },
+    });
+  } catch {
+    return res.status(400).json({ error: 'verification_failed' });
+  }
+  if (!verification.verified) return res.status(400).json({ error: 'verification_failed' });
+
+  // Mark it used in one conditional update, so two requests can't both win.
+  const { count } = await db.actionApproval.updateMany({
+    where: { id: approval.id, approvedAt: null, expiresAt: { gt: new Date() } },
+    data: {
+      approvedAt: new Date(),
+      credentialId: passkey.id,
+      authenticatorData: req.body.response.authenticatorData,
+      clientDataJSON: req.body.response.clientDataJSON,
+      signature: req.body.response.signature,
+    },
+  });
+  if (count === 0) return res.status(409).json({ error: 'already_used' });
+
+  await db.passkey.update({
+    where: { id: passkey.id },
+    data: { counter: verification.authenticationInfo.newCounter },
+  });
+  await approvalLimiter.reset(`approval:${userId}`);
+
+  const action = JSON.parse(approval.action);
+  await actions[action.type].perform(userId, action);
+  return res.json({ ok: true });
+}
+```
+
+The action that runs is the one stored on the server and covered by the signature. The approve request carries only the passkey response, so there's nothing in it to tamper with.
+
+## The client
+
+```ts title="lib/request-approval.ts"
+import { startAuthentication } from '@simplewebauthn/browser';
+
+export async function requestApproval(type: string, params: Record<string, unknown>) {
+  const res = await fetch('/api/approvals', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type, params }),
+  });
+  if (!res.ok) throw new Error((await res.json()).error);
+  const { approvalId, summary, options } = await res.json();
+
+  // Show `summary` in your own dialog with Approve and Cancel buttons.
+  // When the user clicks Approve:
+  const response = await startAuthentication({ optionsJSON: options });
+  const done = await fetch(`/api/approvals/${approvalId}/approve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(response),
+  });
+  if (!done.ok) throw new Error((await done.json()).error);
+}
+```
+
+```ts
+// A "Delete database" button
+await requestApproval('database.delete', { databaseId });
+```
+
+Show the server's `summary` exactly as returned, in large text, with the important parts (names, amounts) stated plainly. Start a new approval if the user cancels or it expires; never reuse one.
+
+## Checking an approval later
+
+Because you stored the signed response, you can prove later that the user's passkey approved that exact action. This helps with disputes, audits and incident reviews.
+
+```ts title="lib/approvals.ts"
+import { verifyAuthenticationResponse } from '@simplewebauthn/server';
+
+export async function verifyStoredApproval(approval, passkey) {
+  const { verified } = await verifyAuthenticationResponse({
+    response: {
+      id: approval.credentialId,
+      rawId: approval.credentialId,
+      type: 'public-key',
+      clientExtensionResults: {},
+      response: {
+        authenticatorData: approval.authenticatorData,
+        clientDataJSON: approval.clientDataJSON,
+        signature: approval.signature,
+      },
+    },
+    expectedChallenge: challengeFor(approval).toString('base64url'),
+    expectedOrigin: origin,
+    expectedRPID: rpID,
+    requireUserVerification: true,
+    credential: {
+      id: passkey.id,
+      publicKey: new Uint8Array(Buffer.from(passkey.publicKey, 'base64url')),
+      counter: 0, // the counter check is only for replay at approval time
+      transports: passkey.transports,
+    },
+  });
+  return verified;
+}
+```
+
+If someone edits the stored `action` afterwards, the rebuilt challenge no longer matches and this returns `false`. This only works while you still have the passkey's public key, so keep public keys of deleted passkeys if you rely on these records.
+
+## What it protects against, and what it doesn't
+
+It protects against:
+
+- **A stolen session cookie.** The attacker can't produce a passkey signature.
+- **Swapping the action.** A signature for one action fails for any other, and the server builds the action from its own data.
+- **Replays.** Each approval is single-use and expires in minutes.
+- **Phishing.** Passkeys only sign for your real domain.
+
+It doesn't protect against:
+
+- **Malicious code running in your own site,** such as XSS or a compromised script. That code could show the user one summary while requesting approval for another action. The passkey prompt only shows your site's name, not the action. Keep a strict Content Security Policy, and for the most valuable actions consider a confirmation on a second device. For example, send an email with the summary and a link that opens the approval on the user's phone.
+- **A user who approves without reading.** Ask rarely, and write summaries that make the consequence obvious.
+
+## Things never to do
+
+- Don't take the action or the summary from the client. Build both on the server from your own data.
+- Don't accept the challenge from the request. Rebuild it from the stored approval.
+- Don't perform the action before the conditional "mark approved" update succeeds.
+- Don't let an approval cover "whatever the user does in the next five minutes." That's what `auth().confirm()` is for.
+- Don't put floats in actions. Use strings or integer minor units (`"620.00"` or `62000`).
+
+## Security checklist
+
+- [ ] The action and summary are built on the server, after a permission check
+- [ ] The challenge is a hash of the approval id, nonce and canonical action
+- [ ] `userVerification: 'required'` and `requireUserVerification: true`
+- [ ] The passkey belongs to the signed-in user
+- [ ] Approvals expire within minutes and are marked used in one conditional update
+- [ ] `perform` checks permission again
+- [ ] Failed attempts are rate limited per user
+- [ ] Approved rows, with the signed response, are kept as an audit trail
+- [ ] The UI shows the server's summary, and cancelled or expired approvals start fresh
