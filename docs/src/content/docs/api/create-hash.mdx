@@ -12,7 +12,7 @@ function createHash(config?: HashConfig): HashInstance
 Creates a password hashing instance powered by bcrypt. Uses `bcryptjs` (pure JavaScript, edge runtime compatible) under the hood.
 
 :::tip
-Password hashing is only needed when you verify credentials yourself — specifically the Laravel-style `attempt()` flow with `hash` + `resolveUserByCredentials`. If you use `attemptUser`, `login(user)` directly, or authenticate via OAuth/external API, you don't need `createHash()` or `bcryptjs` at all.
+Password hashing is only needed when you verify credentials yourself — specifically the automatic `attempt()` mode with `hash` + `resolveUserByCredentials`. If you use `attemptUser`, `login(user)` directly, or authenticate via OAuth/external API, you don't need `createHash()` or `bcryptjs` at all.
 :::
 
 :::note
@@ -129,7 +129,7 @@ await hash.verify(longPassword, hashed); // true
 
 ## Usage with createAuth
 
-Pass the `HashInstance` to `createAuth` to enable the Laravel-style `attempt()` flow:
+Pass the `HashInstance` to `createAuth` to enable the automatic `attempt()` mode:
 
 ```typescript
 import { createAuth, createHash } from 'ideal-auth';

@@ -218,7 +218,7 @@ if (await session.check()) {
 
 #### `attempt()` — Two Modes
 
-**Laravel-style (recommended):** Provide `hash` and `resolveUserByCredentials`. The `attempt()` method strips the credential key (default `'password'`) from credentials, looks up the user with remaining fields, and verifies the hash automatically.
+**Automatic (recommended):** Provide `hash` and `resolveUserByCredentials`. The `attempt()` method strips the credential key (default `'password'`) from credentials, looks up the user with remaining fields, and verifies the hash automatically.
 
 ```typescript
 const auth = createAuth({
@@ -253,7 +253,7 @@ const auth = createAuth({
 
 ### Password Hashing
 
-Password hashing is **only needed for the Laravel-style `attempt()` flow** (`hash` + `resolveUserByCredentials`). If you use `attemptUser`, `login(user)` directly, or `sessionFields` without credential verification, no `HashInstance` or `bcryptjs` is required.
+Password hashing is **only needed for the automatic `attempt()` mode** (`hash` + `resolveUserByCredentials`). If you use `attemptUser`, `login(user)` directly, or `sessionFields` without credential verification, no `HashInstance` or `bcryptjs` is required.
 
 ideal-auth accepts any `HashInstance`:
 

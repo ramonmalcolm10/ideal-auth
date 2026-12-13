@@ -124,7 +124,7 @@ Disclosure through response time is a separate channel, and leaving it open woul
 
 Both `attempt()` and `attemptWithReason()` run `hash.verify()` unconditionally before any branch that could return early, against a cached dummy hash when no user was found. The user-missing and user-found paths cost the same. Asking for the reason doesn't opt out of this.
 
-If you use `attemptUser` instead of the Laravel-style flow, that guarantee is yours to keep: verify against a dummy hash on the miss path too, or the callback reintroduces the oracle.
+If you use `attemptUser` instead of automatic mode (`hash` + `resolveUserByCredentials`), that guarantee is yours to keep: verify against a dummy hash on the miss path too, or the callback reintroduces the oracle.
 
 ## Then fix the funnel
 

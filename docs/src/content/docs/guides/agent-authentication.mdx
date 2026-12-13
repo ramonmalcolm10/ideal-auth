@@ -1,9 +1,9 @@
 ---
 title: Agent Authentication
-description: Give AI agents and automations scoped, revocable API access to user accounts — Laravel Sanctum-style tokens built from existing primitives.
+description: Give AI agents and automations scoped, revocable API access to user accounts — opaque, revocable API tokens built from existing primitives.
 ---
 
-AI agents, MCP clients, and automations increasingly need to call your app *on behalf of a user* — read their data, draft their content, act with their authority. ideal-auth handles browser sessions; agents talk to APIs with a `Bearer` header instead of a cookie. This guide builds that API surface the same way Laravel does with Sanctum: **opaque random tokens, stored hashed, with a list of abilities, revocable by deleting a row** — no JWT, no OAuth server, no new dependencies.
+AI agents, MCP clients, and automations increasingly need to call your app *on behalf of a user* — read their data, draft their content, act with their authority. ideal-auth handles browser sessions; agents talk to APIs with a `Bearer` header instead of a cookie. This guide builds that API surface with **opaque random tokens, stored hashed, with a list of abilities, revocable by deleting a row** — no JWT, no OAuth server, no new dependencies.
 
 Everything comes from primitives you already have: [`generateToken`](/ideal-auth/api/crypto/) for the key material, [`signData`](/ideal-auth/api/crypto/) for an indexable digest so the raw token is never stored, and [`createRateLimiter`](/ideal-auth/api/rate-limiter/) to keep runaway agents in check.
 
@@ -211,4 +211,4 @@ The pasted-token pattern is how Stripe, GitHub (PATs), and OpenAI's own API onbo
 - **Listed integrations** — the ChatGPT connector directory and claude.ai remote MCP connectors expect a standard OAuth 2.1 authorization server (discovery metadata, PKCE, dynamic client registration).
 - **Remote MCP servers** — the MCP specification mandates OAuth 2.1 for authorization.
 
-Even then, ideal-auth doesn't get replaced — an authorization server has to know who the user is before it can show a consent screen, and that login session is exactly what ideal-auth provides. Pair it with a dedicated OAuth library (e.g. `node-oidc-provider`, or the MCP SDK's auth helpers) that delegates "is this user logged in?" back to your existing session. Keeping OAuth — and JWT — out of the core is deliberate: it's the same line Laravel draws between Sanctum and Passport.
+Even then, ideal-auth doesn't get replaced — an authorization server has to know who the user is before it can show a consent screen, and that login session is exactly what ideal-auth provides. Pair it with a dedicated OAuth library (e.g. `node-oidc-provider`, or the MCP SDK's auth helpers) that delegates "is this user logged in?" back to your existing session. Keeping OAuth — and JWT — out of the core is deliberate: first-party API tokens and a full OAuth server are separate concerns, and most apps only need the first.
