@@ -250,10 +250,12 @@ export async function verifyTwoFactor(req, res) {
   if (!valid) {
     return res.status(400).json({ error: 'Invalid 2FA code' });
   }
-  await db.user.update({
-    where: { id: user.id },
-    data: { totpLastUsedCounter: counter },
-  });
+
+  // Spend the code atomically — see "Replay protection" below for why a
+  // plain update isn't enough.
+  if (!(await claimTotpCounter(user.id, counter!))) {
+    return res.status(400).json({ error: 'This code has already been used' });
+  }
 
   // Delete the pending cookie and create a real session
   await cookieBridge.delete('2fa_pending');
@@ -432,29 +434,98 @@ export async function regenerateCodes(req, res) {
 }
 ```
 
+## Accepting codes from the previous time step
+
+Keep the default `window: 1`. It accepts the previous, current and next time step. Don't lower it to `0`, and don't raise it above `1`.
+
+**Why accept the previous step:** a code belongs to the 30-second step in which the app displayed it, not the step in which your server receives it. A user who reads the code at :28 and submits at :33 sends a code from the previous step. With `window: 0` that code fails, and users see "invalid code" for a code they typed correctly. [RFC 6238 §5.2](https://www.rfc-editor.org/rfc/rfc6238#section-5.2) recommends allowing one step back for this delay.
+
+**Why accept the next step:** it covers a phone clock that runs slightly ahead of your server's.
+
+**Why not go wider:** every extra step of `window` accepts two more codes at any moment. At `window: 1`, 3 of the 1,000,000 possible 6-digit codes are valid, so a guess has a 3-in-a-million chance. At `window: 2` it's 5 in a million. A wider window also extends how long a code someone has seen keeps working. If a user's codes keep failing, the cause is usually their phone's clock: ask them to turn on automatic date and time. Don't widen the window for everyone.
+
+Accepting the previous step doesn't weaken [replay protection](#replay-protection). Once a code is accepted, its time step is recorded, and every code from that step or earlier is rejected, including the previous step's code.
+
+<Aside>
+  The window limits how long a code stays valid, not how many guesses an attacker gets. Rate limit verification attempts per user as well (see [Rate limiting](/guides/rate-limiting/)).
+</Aside>
+
 ## Replay protection
 
-TOTP codes are valid for the current time step plus any steps within the configured `window`. With the default settings (30-second period, window of 1), a code is valid for up to 90 seconds (the previous, current, and next time steps). This means a code could be reused within that window.
+TOTP codes are valid for the current time step plus any steps within the configured `window`. With the default settings (30-second period, window of 1), a code is valid for up to 90 seconds (the previous, current, and next time steps). Without replay protection, a code that has just been used to sign in still works for the rest of that window.
 
-`verify()` handles this: it returns the time step the code matched, and rejects codes at or before the `lastUsedCounter` you pass in. Persist the counter after each successful verification (as shown in Step 2 above) and every code becomes single-use:
+### Is it required?
+
+Yes. It isn't an optional hardening step. [RFC 6238 §5.2](https://www.rfc-editor.org/rfc/rfc6238#section-5.2), the TOTP specification, says the verifier **MUST NOT** accept the second attempt of the same OTP after the first one has been validated. A TOTP verifier that accepts the same code twice does not conform to the spec.
+
+That's why `lastUsedCounter` is a required parameter of `verify()`, not an option. Passing `null` on every call turns replay protection off. Pass `null` only when the user has never verified a code, such as at enrollment.
+
+### What it protects against
+
+Replay protection stops a code from working a **second** time. It matters when someone sees the code while or after the user enters it:
+
+- Someone watches the user type it, or sees it during a screen share
+- A request log, error tracker or analytics tool records the submitted form
+- A malicious browser extension reads the input
+- A double-submitted form or a retried request sends it again
+
+It does **not** stop a real-time phishing proxy. That attacker uses the code first, before the user's own request reaches you. Defending against that needs phishing-resistant credentials such as [passkeys](/guides/passkeys/).
+
+**The cost to users:** a user who signs in on two devices within the same 30 seconds can't use the same code twice. They wait for the next code. This rarely comes up, and a clear message such as "This code has already been used. Wait for the next one." covers it.
+
+### Spend the counter atomically
+
+`verify()` returns the time step the code matched. It rejects codes at or before the `lastUsedCounter` you pass in. Persisting that counter makes every code single-use.
+
+The common way to persist it is a read-verify-write: read `totpLastUsedCounter`, call `verify()`, then `update()`. That sequence has a race. Two requests carrying the same code can both read the old counter, both pass `verify()`, and both sign in. Close it with a **conditional update**: only write the counter if it is still older than the one you matched, and treat "no row updated" as a replay.
+
+```ts
+/**
+ * Claims a TOTP time step for a user. Returns false if a concurrent
+ * request (or an earlier one) already spent this step or a later one.
+ */
+async function claimTotpCounter(userId: string, counter: number): Promise<boolean> {
+  const { count } = await db.user.updateMany({
+    where: {
+      id: userId,
+      OR: [
+        { totpLastUsedCounter: null },
+        { totpLastUsedCounter: { lt: counter } },
+      ],
+    },
+    data: { totpLastUsedCounter: counter },
+  });
+  return count === 1;
+}
+```
 
 ```ts
 const { valid, counter } = totp.verify(
   code,
   secret,
-  user.totpLastUsedCounter, // null on first use
+  user.totpLastUsedCounter, // null only if the user has never verified a code
 );
 if (!valid) {
-  return res.status(400).json({ error: 'Invalid or already used 2FA code' });
+  return res.status(400).json({ error: 'Invalid 2FA code' });
 }
 
 // counter is the step the code actually matched (may be the previous or
-// next step within the drift window) — persist it, not the current time
-await db.user.update({
-  where: { id: user.id },
-  data: { totpLastUsedCounter: counter },
-});
+// next step within the drift window). Persist it, not the current time.
+if (!(await claimTotpCounter(user.id, counter!))) {
+  return res.status(400).json({ error: 'This code has already been used' });
+}
 ```
+
+In plain SQL, the claim is a single statement. Check that it affected one row:
+
+```sql
+UPDATE users
+SET totp_last_used_counter = $2
+WHERE id = $1
+  AND (totp_last_used_counter IS NULL OR totp_last_used_counter < $2);
+```
+
+Spend the counter on **every** successful TOTP check, not only at login. This includes step-up confirmation before sensitive actions and confirming 2FA changes. Use the one column for all of them, so a code accepted in one place can't be reused in another.
 
 ### Database schema addition
 
@@ -464,28 +535,19 @@ Add a column to track the last used time step:
 ALTER TABLE users ADD COLUMN totp_last_used_counter BIGINT;
 ```
 
-<Aside>
-  Replay protection is most important in scenarios where an attacker might intercept a valid TOTP code (e.g., shoulder surfing, compromised clipboard). For most applications, the short validity window of TOTP codes already provides reasonable protection, but adding replay protection is a best practice.
-</Aside>
-
 ## Disabling 2FA
 
-Always require the user's current password before disabling 2FA. This prevents an attacker who has access to an active session from removing the second factor.
+Require a recent confirmation with the second factor itself before disabling 2FA. A password alone isn't enough: an attacker who has the user's password and an active session could otherwise remove the factor that was meant to stop them. The `requireRecentAuth()` guard from [Confirming Sensitive Actions](/guides/confirm-sensitive-actions/) enforces this. It never offers a password to a user who has 2FA, only a passkey, 2FA code or recovery code.
 
 ```ts
 // POST /api/2fa/disable
 export async function disableTwoFactor(req, res) {
-  const user = await getAuthenticatedUser(req);
-  const { password } = req.body;
+  const gate = await requireRecentAuth();
+  if (!gate.ok) return res.status(gate.status).json(gate.body);
 
-  if (!user.twoFactorEnabled) {
+  const user = await db.user.findUnique({ where: { id: gate.userId } });
+  if (!user?.twoFactorEnabled) {
     return res.status(400).json({ error: '2FA is not enabled' });
-  }
-
-  // Verify current password
-  const valid = await hash.verify(password, user.password);
-  if (!valid) {
-    return res.status(401).json({ error: 'Invalid password' });
   }
 
   // Clear all 2FA data
@@ -529,7 +591,7 @@ CREATE TABLE users (
 - Never log or expose the TOTP secret after initial setup
 - Show recovery codes exactly once; store only the bcrypt hashes
 - Use a short-lived pending cookie (5 minutes or less) for the 2FA intermediate state
-- Implement replay protection by tracking the last used time step
-- Require password verification before disabling 2FA
+- Implement replay protection by tracking the last used time step, written with a conditional update so concurrent requests can't spend the same code
+- Require a recent 2FA or passkey confirmation (not just a password) before disabling 2FA
 - Rate limit 2FA verification attempts to prevent brute force
 - Use the `2fa_pending` cookie only over HTTPS in production

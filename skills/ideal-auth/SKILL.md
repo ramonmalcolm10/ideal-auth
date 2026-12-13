@@ -1609,11 +1609,18 @@ if (user.totpEnabled) {
     throw new Error('Invalid 2FA code');
   }
 
-  // Persist the returned counter for the next verification
-  await db.user.update({
-    where: { id: user.id },
+  // Persist the returned counter with a CONDITIONAL update. A plain update
+  // lets two concurrent requests with the same code both succeed.
+  const { count } = await db.user.updateMany({
+    where: {
+      id: user.id,
+      OR: [{ totpLastUsedCounter: null }, { totpLastUsedCounter: { lt: result.counter! } }],
+    },
     data: { totpLastUsedCounter: result.counter },
   });
+  if (count === 0) {
+    throw new Error('This code has already been used');
+  }
 }
 
 await auth().login(user);
@@ -1676,6 +1683,42 @@ export async function loginAction(formData: FormData) {
 }
 ```
 
+**TOTP rules:**
+- Replay protection is required by RFC 6238 §5.2 (a code must not be accepted twice). Pass `null` as `lastUsedCounter` only before the user's first successful verification.
+- Spend the counter on every successful TOTP check (login, step-up, 2FA changes) using the same column.
+- Keep `window: 1`. It accepts the previous step, which a code typed near the end of its 30 seconds usually falls into. Never use `0`. Don't go above `1`, since each extra step accepts two more codes.
+- Replay protection doesn't stop a real-time phishing proxy. Passkeys and security keys do.
+
+### Confirming Sensitive Actions (step-up / reauth)
+
+Require a recent confirmation before changing email or password, adding or removing factors, viewing recovery codes, creating API tokens, deleting the account, or moving money. Record it in a short-lived purpose-bound token cookie, tied to the user id:
+
+```typescript
+const reauthTokens = createTokenVerifier({ secret, purpose: 'reauth', expiryMs: 15 * 60_000 });
+
+// After a successful confirmation (and after password/passkey/2FA login):
+await cookieBridge.set('reauth', reauthTokens.createToken(String(userId)), {
+  httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: 15 * 60,
+});
+
+// Guard: 403 { error: 'reauth_required', methods } when this is false
+const r = reauthTokens.verifyToken((await cookieBridge.get('reauth')) ?? '');
+const confirmed = r !== null && r.userId === String(userId) && Date.now() - r.iatMs <= maxAgeMs;
+```
+
+Rules:
+- **Methods:**
+  - A user with a passkey or 2FA confirms with passkey, TOTP or a recovery code. **Never offer them a password.**
+  - Password-only users confirm with their password.
+  - Social-only users confirm with an email code (OTP with `purpose: 'reauth'`).
+- Confirm routes must check the submitted method is allowed for that user, and rate limit failures per user.
+- Passkey confirmation: `userVerification: 'required'`, and the passkey must belong to the signed-in user.
+- TOTP confirmation spends the same replay counter as login.
+- Social login does not count as a confirmation. Redirecting to the provider again usually signs the user straight back in. OIDC `prompt=login`/`max_age` + `auth_time` works only on some providers.
+- Email changes are confirmed at the current address. For money movement, confirm every time (short `maxAgeMs`, then clear the cookie). Clear the cookie on logout.
+
+Full guide: https://ramonmalcolm10.github.io/ideal-auth/guides/confirm-sensitive-actions/
+
 ### Remember Me
 
 ```typescript
@@ -1735,6 +1778,12 @@ if (verification.verified) {
 - `userVerification: 'preferred'` for most apps, `'required'` for high-security
 - Passkeys with user verification can replace 2FA (biometric/PIN is the second factor)
 - Rate limit the options and verify endpoints
+
+### Hardware security keys (YubiKey, Titan)
+- Same WebAuthn code. For an "Add security key" button, pass `preferredAuthenticatorType: 'securityKey'` to `generateRegistrationOptions`. It's a hint, not a restriction.
+- Keys hold a limited number of discoverable credentials (YubiKey 5: 25 before firmware 5.7, 100 on 5.7+). For a key used only after the password, use `residentKey: 'discouraged'` and pass `allowCredentials` at login.
+- Keys aren't synced (`credentialDeviceType: 'singleDevice'`, `credentialBackedUp: false`). Prompt the user to register a spare.
+- Keep `attestationType: 'none'` unless a policy requires restricting key models.
 
 ---
 
@@ -1861,7 +1910,7 @@ redirect(safeRedirect(redirectTo, '/dashboard'));
 
 ### TOTP codes not verifying
 - Server clock must be synced (use NTP)
-- Don't set `window: 0` — too strict for real-world use
+- Don't set `window: 0` — too strict for real-world use. Don't widen past `1` either; fix the phone's clock (automatic date and time) instead
 - Verify the TOTP secret round-trips correctly through storage
 - A code at or before the persisted `lastUsedCounter` is rejected (replay protection) — wait for the next code
 - Ensure you persist the returned `counter` on success and pass the stored value back on the next `verify` call
@@ -2156,7 +2205,9 @@ Before deploying, verify:
 - [ ] Tokens are in URL paths, not query strings
 - [ ] Token `iatMs` is checked against relevant timestamps
 - [ ] TOTP secret is stored encrypted in database
-- [ ] TOTP `counter` is persisted after each successful verification (replay protection)
+- [ ] TOTP `counter` is persisted after each successful verification (replay protection), with a conditional update
+- [ ] Sensitive actions (email/password change, factor changes, account deletion, payouts) require a recent confirmation
+- [ ] Users with a passkey or 2FA can't confirm sensitive actions or disable 2FA with a password alone
 - [ ] Recovery codes are shown once, stored hashed
 - [ ] Post-login redirects are validated with `safeRedirect`
 - [ ] Error messages don't leak user existence ("Invalid email or password")

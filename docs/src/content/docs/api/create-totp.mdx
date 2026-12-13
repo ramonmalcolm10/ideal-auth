@@ -140,16 +140,28 @@ if (!valid) {
   return { error: 'Invalid verification code.' };
 }
 
-// Persist the matched counter so this code can never be replayed
-await db.user.update({
-  where: { id: user.id },
+// Persist the matched counter so this code can never be replayed.
+// Make the write conditional: a plain update lets two concurrent
+// requests with the same code both succeed.
+const { count } = await db.user.updateMany({
+  where: {
+    id: user.id,
+    OR: [{ totpLastUsedCounter: null }, { totpLastUsedCounter: { lt: counter! } }],
+  },
   data: { totpLastUsedCounter: counter },
 });
+if (count === 0) {
+  return { error: 'This code has already been used.' };
+}
 ```
+
+Replay protection is required by [RFC 6238 §5.2](https://www.rfc-editor.org/rfc/rfc6238#section-5.2), which is why `lastUsedCounter` is a required parameter. See [Replay protection](/guides/two-factor-auth/#replay-protection) for what it does and doesn't protect against.
 
 Tokens are normalized before verification: whitespace is stripped (so `"123 456"` works), and anything that is not exactly `digits` digits is rejected.
 
 The `window` configuration determines how many adjacent time steps are checked. With the default window of `1`, the current time step and one step in each direction are checked (3 codes total). This accommodates minor clock drift between the server and the user's authenticator app.
+
+Keep it at `1`. Accepting the previous step matters most: a code typed near the end of its 30 seconds usually reaches the server in the next step. Each step beyond `1` accepts two more codes, which raises the odds of a guess succeeding. See [Accepting codes from the previous time step](/guides/two-factor-auth/#accepting-codes-from-the-previous-time-step).
 
 ---
 

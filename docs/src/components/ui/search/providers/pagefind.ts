@@ -58,7 +58,11 @@ const defaultFilters: PagefindFilters | undefined =
 export const provider: SearchProvider = {
   async init() {
     if (pagefind) return;
-    const baseUrl = new URL(import.meta.env.BASE_URL ?? "/", window.location.origin);
+    // BASE_URL is "/ideal-auth" with no trailing slash. Without one, URL
+    // resolution replaces the last segment, and the import goes to
+    // /pagefind/pagefind.js at the domain root (a 404), not /ideal-auth/pagefind/.
+    const base = (import.meta.env.BASE_URL ?? "/").replace(/\/?$/, "/");
+    const baseUrl = new URL(base, window.location.origin);
     const pagefindUrl = new URL("pagefind/pagefind.js", baseUrl);
     pagefind = (await import(/* @vite-ignore */ pagefindUrl.href)) as PagefindApi;
     await pagefind.init();

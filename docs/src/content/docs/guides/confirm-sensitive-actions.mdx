@@ -1,0 +1,384 @@
+---
+title: Confirming Sensitive Actions
+description: Ask a signed-in user to prove it's still them before a sensitive action, with a passkey, 2FA, password or email code. Includes social-login users.
+---
+
+A session cookie proves that someone signed in at some point. It doesn't prove the person at the keyboard right now is the account owner. Someone could be at an unlocked laptop, or hold a stolen session cookie. For actions that are hard to undo, ask the user to confirm it's them first. This is also called *step-up authentication*, *re-authentication* or *sudo mode*.
+
+ideal-auth doesn't need a dedicated feature for this. A purpose-bound [`createTokenVerifier`](/api/create-token-verifier/) token in a short-lived cookie records that the user recently confirmed. A guard checks it before each sensitive action.
+
+## Which actions need it
+
+Require a recent confirmation before any action that would let an attacker keep the account, lock the owner out, or move value:
+
+- Changing the email address or password
+- Adding or removing a passkey, or turning 2FA on or off
+- Viewing or regenerating recovery codes
+- Creating API tokens
+- Deleting the account
+- Payouts, transfers, changing payout details
+
+Ordinary actions, such as editing a profile or posting content, don't need it. If users are asked to confirm too often, they stop paying attention to the prompt.
+
+## How it works
+
+1. A sensitive route calls `requireRecentAuth()`. If there's no recent confirmation, it responds `403` with `reauth_required` and a list of the methods this user can confirm with.
+2. The client shows a confirm dialog for those methods. The user confirms with a passkey, 2FA code, password or email code.
+3. The confirm route verifies it and sets a signed `reauth` cookie that's valid for 15 minutes.
+4. The client retries the original request, which now passes.
+
+## Setup
+
+```ts title="lib/reauth.ts"
+import { createRateLimiter, createTokenVerifier } from 'ideal-auth';
+import { auth } from './auth';
+import { cookieBridge } from './cookies';
+import { db } from './db';
+
+const REAUTH_COOKIE = 'reauth';
+const REAUTH_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+const reauthTokens = createTokenVerifier({
+  secret: process.env.IDEAL_AUTH_SECRET!,
+  purpose: 'reauth', // tokens from other flows never verify here
+  expiryMs: REAUTH_TTL_MS,
+});
+
+// Counts failed confirmations per user, across every method.
+export const reauthLimiter = createRateLimiter({
+  maxAttempts: 5,
+  windowMs: 15 * 60 * 1000,
+});
+
+/** Record that this user just proved it's them. */
+export async function markConfirmed(userId: string) {
+  await cookieBridge.set(REAUTH_COOKIE, reauthTokens.createToken(String(userId)), {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'strict',
+    path: '/',
+    maxAge: REAUTH_TTL_MS / 1000,
+  });
+}
+
+/**
+ * True if this user confirmed within `maxAgeMs`. Pass a shorter
+ * `maxAgeMs` for riskier actions, e.g. 5 minutes before a payout.
+ */
+export async function hasRecentConfirmation(userId: string, maxAgeMs = REAUTH_TTL_MS) {
+  const token = await cookieBridge.get(REAUTH_COOKIE);
+  if (!token) return false;
+
+  const result = reauthTokens.verifyToken(token);
+  return (
+    result !== null &&
+    result.userId === String(userId) && // a token from another account never counts
+    Date.now() - result.iatMs <= maxAgeMs
+  );
+}
+
+export async function clearConfirmation() {
+  await cookieBridge.delete(REAUTH_COOKIE);
+}
+```
+
+The user id check matters. If someone signs out and a different person signs in on the same browser, the earlier person's confirmation doesn't carry over. Also call `clearConfirmation()` in your logout route.
+
+## Choosing confirm methods
+
+Offer the methods the user actually has, strongest first. When a user has a passkey or 2FA, **don't** offer the password. A password is the factor most likely to be phished or reused, and accepting it would let an attacker who has it skip the second factor the user set up.
+
+| The user has | They can confirm with |
+|---|---|
+| A passkey and/or 2FA | Passkey, 2FA code or recovery code |
+| A password, no passkey or 2FA | Password |
+| Only social login | An email code to their verified address |
+
+```ts title="lib/reauth.ts (continued)"
+export type ConfirmMethod = 'passkey' | 'totp' | 'password' | 'email';
+
+export async function confirmMethods(userId: string): Promise<ConfirmMethod[]> {
+  const user = await db.user.findUnique({ where: { id: userId } });
+  if (!user) return [];
+
+  const methods: ConfirmMethod[] = [];
+  if ((await db.passkey.count({ where: { userId } })) > 0) methods.push('passkey');
+  if (user.twoFactorEnabled) methods.push('totp');
+  if (methods.length > 0) return methods;
+
+  return user.password ? ['password'] : ['email'];
+}
+```
+
+## Guarding a sensitive route
+
+```ts title="lib/reauth.ts (continued)"
+/**
+ * Returns the signed-in user id, or a response to send instead:
+ * 401 when signed out, 403 reauth_required when not recently confirmed.
+ */
+export async function requireRecentAuth(options?: { maxAgeMs?: number }) {
+  const userId = await auth().id();
+  if (!userId) {
+    return { ok: false as const, status: 401, body: { error: 'unauthenticated' } };
+  }
+
+  if (!(await hasRecentConfirmation(userId, options?.maxAgeMs))) {
+    return {
+      ok: false as const,
+      status: 403,
+      body: { error: 'reauth_required', methods: await confirmMethods(userId) },
+    };
+  }
+
+  return { ok: true as const, userId };
+}
+```
+
+```ts
+// POST /api/account/email
+export async function changeEmail(req, res) {
+  const gate = await requireRecentAuth();
+  if (!gate.ok) return res.status(gate.status).json(gate.body);
+
+  // ...send a confirmation code to the CURRENT address, then change it
+}
+```
+
+For the riskiest actions, ask for a fresh confirmation every time. Use a short `maxAgeMs`, and clear the confirmation once it's been used:
+
+```ts
+// POST /api/payouts
+const gate = await requireRecentAuth({ maxAgeMs: 5 * 60 * 1000 });
+if (!gate.ok) return res.status(gate.status).json(gate.body);
+
+await clearConfirmation(); // the next payout asks again
+await createPayout(gate.userId, req.body);
+```
+
+## The confirm routes
+
+Every confirm route does the same four things:
+
+1. Load the user.
+2. Check the method is one `confirmMethods()` allows for them. Without this check, a user with 2FA could confirm with just a password.
+3. Rate limit per user.
+4. On success, call `markConfirmed()`.
+
+```ts title="lib/reauth.ts (continued)"
+/** Shared start of every confirm route. */
+export async function beginConfirm(method: ConfirmMethod) {
+  const userId = await auth().id();
+  if (!userId) return { ok: false as const, status: 401, error: 'unauthenticated' };
+
+  if (!(await confirmMethods(userId)).includes(method)) {
+    return { ok: false as const, status: 400, error: 'method_not_allowed' };
+  }
+
+  const limit = await reauthLimiter.attempt(`reauth:${userId}`);
+  if (!limit.allowed) return { ok: false as const, status: 429, error: 'too_many_attempts' };
+
+  const user = await db.user.findUnique({ where: { id: userId } });
+  if (!user) return { ok: false as const, status: 401, error: 'unauthenticated' };
+
+  return { ok: true as const, user };
+}
+
+export async function finishConfirm(userId: string) {
+  await reauthLimiter.reset(`reauth:${userId}`);
+  await markConfirmed(userId);
+}
+```
+
+`auth().user()` strips the password hash from the user it returns. That's why `beginConfirm` loads the user from the database itself.
+
+### Password
+
+```ts
+// POST /api/reauth/password
+export async function confirmWithPassword(req, res) {
+  const start = await beginConfirm('password');
+  if (!start.ok) return res.status(start.status).json({ error: start.error });
+
+  if (!(await hash.verify(req.body.password, start.user.password))) {
+    return res.status(400).json({ error: 'Incorrect password' });
+  }
+
+  await finishConfirm(start.user.id);
+  return res.json({ confirmed: true });
+}
+```
+
+### 2FA code or recovery code
+
+Spend the TOTP counter exactly as login does, using the `claimTotpCounter()` helper from [Replay protection](/guides/two-factor-auth/#replay-protection). A code used to confirm can't then be used to sign in, or the other way round.
+
+```ts
+// POST /api/reauth/totp
+export async function confirmWithTotp(req, res) {
+  const start = await beginConfirm('totp');
+  if (!start.ok) return res.status(start.status).json({ error: start.error });
+  const { user } = start;
+
+  if (req.body.recoveryCode) {
+    const { valid, remaining } = await verifyRecoveryCode(
+      req.body.recoveryCode,
+      user.recoveryCodeHashes,
+      hash,
+    );
+    if (!valid) return res.status(400).json({ error: 'Invalid recovery code' });
+    await db.user.update({ where: { id: user.id }, data: { recoveryCodeHashes: remaining } });
+  } else {
+    const secret = await decrypt(user.totpSecret, process.env.ENCRYPTION_KEY);
+    const { valid, counter } = totp.verify(req.body.code, secret, user.totpLastUsedCounter);
+    if (!valid || !(await claimTotpCounter(user.id, counter!))) {
+      return res.status(400).json({ error: 'Invalid or already used code' });
+    }
+  }
+
+  await finishConfirm(user.id);
+  return res.json({ confirmed: true });
+}
+```
+
+### Passkey
+
+Reuse the [passkey login](/guides/passkeys/) flow with two differences:
+
+- **Require user verification.** Use `userVerification: 'required'` in the options and `requireUserVerification: true` when verifying. Then the device asks for a fingerprint, face or PIN, not just a tap.
+- **Check the passkey belongs to the signed-in user.** At login, any registered passkey identifies its owner. Here, it must be one of *this* user's passkeys, or anyone could confirm with their own.
+
+```ts
+// POST /api/reauth/passkey/options
+const options = await generateAuthenticationOptions({
+  rpID,
+  userVerification: 'required',
+  allowCredentials: userPasskeys.map((p) => ({ id: p.id, transports: p.transports })),
+});
+// store options.challenge in a short-lived cookie, as in the login flow
+```
+
+```ts
+// POST /api/reauth/passkey/verify
+const start = await beginConfirm('passkey');
+if (!start.ok) return res.status(start.status).json({ error: start.error });
+
+const passkey = await db.passkey.findUnique({ where: { id: req.body.id } });
+if (!passkey || passkey.userId !== start.user.id) {
+  return res.status(400).json({ error: 'Passkey not recognized' });
+}
+
+const verification = await verifyAuthenticationResponse({
+  response: req.body,
+  expectedChallenge,
+  expectedOrigin: origin,
+  expectedRPID: rpID,
+  requireUserVerification: true,
+  credential: {
+    id: passkey.id,
+    publicKey: Buffer.from(passkey.publicKey, 'base64url'),
+    counter: passkey.counter,
+    transports: passkey.transports,
+  },
+});
+if (!verification.verified) {
+  return res.status(400).json({ error: 'Verification failed' });
+}
+
+await db.passkey.update({
+  where: { id: passkey.id },
+  data: { counter: Number(verification.authenticationInfo.newCounter) },
+});
+await finishConfirm(start.user.id);
+```
+
+### Email code
+
+Use the codes from the [OTP guide](/guides/otp/) with `purpose: 'reauth'`. That keeps a confirmation code from ever working as a login code. Mark the code used with a conditional update, so two requests can't both spend it:
+
+```ts
+// POST /api/reauth/email/send
+const userId = await auth().id();
+if (!userId || !(await confirmMethods(userId)).includes('email')) {
+  return res.status(400).json({ error: 'method_not_allowed' });
+}
+const user = await db.user.findUnique({ where: { id: userId } });
+const code = await issueOtp(user.id, 'reauth');
+await sendEmail({ to: user.email, subject: `Your confirmation code: ${code}` });
+```
+
+```ts
+// POST /api/reauth/email/verify
+const start = await beginConfirm('email');
+if (!start.ok) return res.status(start.status).json({ error: start.error });
+
+const row = await db.otpCode.findFirst({
+  where: { userId: start.user.id, purpose: 'reauth', consumedAt: null, expiresAt: { gt: new Date() } },
+});
+if (!row || !(await otpHash.verify(req.body.code, row.codeHash))) {
+  return res.status(400).json({ error: 'Invalid or expired code' });
+}
+
+const { count } = await db.otpCode.updateMany({
+  where: { id: row.id, consumedAt: null },
+  data: { consumedAt: new Date() },
+});
+if (count === 0) return res.status(400).json({ error: 'Invalid or expired code' });
+
+await finishConfirm(start.user.id);
+```
+
+## Users who only sign in with Google, GitHub or another provider
+
+These users have no password, so something else has to stand in for it.
+
+**Sending them through the provider again proves very little.** The provider usually still has a session in the browser, so it sends them straight back without asking for anything. Someone at an unlocked laptop would "confirm" with one click. [Federated logout](/guides/federated-logout/) runs into the same problem.
+
+**Forcing the provider to ask again only works with some providers.** OpenID Connect defines `prompt=login` and `max_age=0` to request a fresh sign-in. The ID token's `auth_time` claim then tells you when the user actually signed in at the provider. Check `auth_time` yourself, since a provider can ignore the request. Support varies: Google doesn't accept `prompt=login`, and GitHub's OAuth flow isn't OpenID Connect, so it has no `auth_time`. Use this only for providers you have tested.
+
+**An email code to their verified address works for everyone.** It proves control of the inbox, which is already what account recovery relies on. That's why the method table above gives social-only users `email`. If a social-only user has added a passkey or 2FA, they confirm with that instead.
+
+## Counting sign-in as a confirmation
+
+A user who has just signed in shouldn't be asked to confirm straight away. Call `markConfirmed()` right after `auth().login()` in your password, passkey and 2FA login routes.
+
+**Don't** call it after social login. The provider may have signed them in without asking for anything, as described above.
+
+## The client
+
+Handle `reauth_required` in one place. Show the confirm dialog with the methods from the response, then retry the request the user was making:
+
+```ts
+async function sensitiveFetch(input: RequestInfo, init?: RequestInit) {
+  let res = await fetch(input, init);
+
+  if (res.status === 403) {
+    const body = await res.clone().json();
+    if (body.error === 'reauth_required') {
+      const confirmed = await openConfirmDialog(body.methods); // your UI
+      if (confirmed) res = await fetch(input, init);
+    }
+  }
+
+  return res;
+}
+```
+
+## Rules worth keeping
+
+- **Factor changes need a factor at least as strong.** Turning off 2FA or removing a passkey must not be possible with just a password. The method table already enforces this: a user with 2FA or a passkey can't confirm with a password.
+- **Email changes are confirmed at the current address.** Send the confirmation code or link to the address being replaced, not the new one. Otherwise an attacker with the session can move the account to an inbox they control.
+- **Keep the window short.** 15 minutes is a reasonable default. For money movement, confirm every time.
+- **Notify the user.** Email the account owner after a password change, email change, or any factor being added or removed, so they can act if it wasn't them.
+
+## Security checklist
+
+- The `reauth` token is checked against the signed-in user's id
+- Confirm routes only accept methods `confirmMethods()` returns for that user
+- Users with a passkey or 2FA can't confirm with a password alone
+- Failed confirmations are rate limited per user
+- Passkey confirmation requires user verification and the user's own passkey
+- TOTP confirmations spend the same replay counter as login
+- Email codes use their own `purpose` and are consumed with a conditional update
+- Social login doesn't count as a confirmation
+- Logout clears the `reauth` cookie
