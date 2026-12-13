@@ -1737,6 +1737,15 @@ await auth().login(user, { remember: true });
 
 ---
 
+### Approving a Specific Action with a Passkey
+
+For irreversible or high-value actions (deleting a production database, full-access API tokens, payouts), approve the exact action rather than relying only on `auth().isConfirmed()`. Guide: /guides/passkey-action-approval/
+
+- `POST /api/approvals`: check permission, build the action and its summary **on the server** from your own data, store `{ action: canonicalJSON(action), summary, nonce, expiresAt: now + 5min }`, then `generateAuthenticationOptions({ challenge: sha256('ideal-auth-approval:v1\n' + id + '\n' + nonce + '\n' + action), userVerification: 'required', allowCredentials: userPasskeys })`.
+- `POST /api/approvals/:id/approve`: owner + not used + not expired; passkey belongs to `auth().id()`; `verifyAuthenticationResponse` with `expectedChallenge` rebuilt from the stored row (never from the request) and `requireUserVerification: true`; mark used with one conditional update (`approvedAt IS NULL AND expiresAt > now`); store authenticatorData/clientDataJSON/signature for later re-verification; update counter; then `perform` (re-checks permission).
+- Canonical JSON = sorted keys; no floats (amounts as strings or minor units).
+- Limitation: the passkey prompt shows only the site, not the action, so XSS could swap what's displayed. Keep a strict CSP.
+
 ## Social Login (OAuth) & Account Linking
 
 ideal-auth doesn't talk to OAuth providers. Use Arctic (`bun add arctic`) for the exchange, then `auth().login(user)`.

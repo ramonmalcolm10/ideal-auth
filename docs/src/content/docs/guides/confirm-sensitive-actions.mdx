@@ -20,6 +20,8 @@ Require a recent confirmation before any action that would let an attacker keep 
 
 Ordinary actions, such as editing a profile or posting content, don't need it. If users are asked to confirm too often, they stop paying attention to the prompt.
 
+For a few irreversible or high-value actions, such as deleting a production database or sending a payout, you can go further and have the user approve that exact action with a passkey. See [Approving actions with a passkey](/guides/passkey-action-approval/).
+
 ## How it works
 
 1. A sensitive route calls `requireRecentAuth()`. If there's no recent confirmation, it responds `403` with `reauth_required` and a list of the methods this user can confirm with.
