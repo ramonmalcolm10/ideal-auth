@@ -1,0 +1,395 @@
+---
+title: Social Login & Account Linking
+description: Sign in with Google or GitHub, link and unlink providers safely, and let social-only users add a password.
+---
+
+ideal-auth doesn't talk to OAuth providers itself. Use [Arctic](https://arcticjs.dev) for the OAuth exchange, then call `auth().login(user)`, as with every other sign-in method.
+
+The OAuth exchange is the easy part. The hard part is deciding **which of your users** a Google or GitHub sign-in belongs to. Getting that wrong is one of the most common ways apps let attackers take over accounts. Most of this guide is about those rules.
+
+## Installation
+
+```bash
+bun add arctic
+```
+
+```ts title="lib/oauth.ts"
+import { GitHub, Google } from 'arctic';
+
+export const google = new Google(
+  process.env.GOOGLE_CLIENT_ID!,
+  process.env.GOOGLE_CLIENT_SECRET!,
+  `${process.env.APP_URL}/auth/google/callback`,
+);
+
+export const github = new GitHub(
+  process.env.GITHUB_CLIENT_ID!,
+  process.env.GITHUB_CLIENT_SECRET!,
+  `${process.env.APP_URL}/auth/github/callback`,
+);
+```
+
+## Database schema
+
+Store provider links in their own table. One user can have several, and the password column is nullable, because a user who signed up with Google has no password.
+
+```sql
+CREATE TABLE users (
+  id                  TEXT PRIMARY KEY,
+  email               TEXT UNIQUE NOT NULL,
+  email_verified_at   TIMESTAMPTZ,
+  password            TEXT,          -- NULL for social-only users
+  password_changed_at TIMESTAMPTZ
+);
+
+CREATE TABLE oauth_accounts (
+  provider          TEXT NOT NULL,   -- 'google', 'github'
+  provider_user_id  TEXT NOT NULL,   -- the provider's stable id, NOT the email
+  user_id           TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (provider, provider_user_id)
+);
+```
+
+<Aside type="caution">
+  Identify provider accounts by the provider's user id (`sub` for Google, the numeric `id` for GitHub), never by email. Users change their email at the provider, and some providers let users set an email they haven't verified.
+</Aside>
+
+## Starting sign-in
+
+Generate a `state` value, plus a PKCE code verifier for providers that support it, and store both in short-lived httpOnly cookies. The callback refuses any response whose `state` doesn't match. That stops an attacker from making your browser complete *their* sign-in.
+
+```ts
+import { generateCodeVerifier, generateState } from 'arctic';
+
+const oauthCookie = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'lax' as const, // must be lax: the provider redirects back cross-site
+  path: '/',
+  maxAge: 600, // 10 minutes
+};
+
+// GET /auth/google
+export async function startGoogle(req, res) {
+  const state = generateState();
+  const codeVerifier = generateCodeVerifier();
+  await cookieBridge.set('oauth_state', state, oauthCookie);
+  await cookieBridge.set('oauth_code_verifier', codeVerifier, oauthCookie);
+
+  const url = google.createAuthorizationURL(state, codeVerifier, ['openid', 'email', 'profile']);
+  return res.redirect(url.toString());
+}
+
+// GET /auth/github (GitHub doesn't use PKCE)
+export async function startGitHub(req, res) {
+  const state = generateState();
+  await cookieBridge.set('oauth_state', state, oauthCookie);
+
+  const url = github.createAuthorizationURL(state, ['read:user', 'user:email']);
+  return res.redirect(url.toString());
+}
+```
+
+## The callback: getting a profile you can trust
+
+Each provider's callback turns the response into one shape: who the provider says this is, and whether the provider has verified the email.
+
+```ts
+import { decodeIdToken } from 'arctic';
+
+type SocialProfile = {
+  provider: 'google' | 'github';
+  providerUserId: string;
+  email: string | null;
+  emailVerified: boolean;
+};
+
+async function checkState(req) {
+  const expected = await cookieBridge.get('oauth_state');
+  await cookieBridge.delete('oauth_state');
+  return Boolean(expected) && req.query.state === expected;
+}
+
+// GET /auth/google/callback
+async function googleProfile(req): Promise<SocialProfile | null> {
+  if (!(await checkState(req))) return null;
+  const codeVerifier = await cookieBridge.get('oauth_code_verifier');
+  await cookieBridge.delete('oauth_code_verifier');
+  if (!codeVerifier) return null;
+
+  const tokens = await google.validateAuthorizationCode(req.query.code, codeVerifier);
+  // The ID token came straight from Google's token endpoint over TLS,
+  // so its claims can be read without verifying its signature again.
+  const claims = decodeIdToken(tokens.idToken()) as {
+    sub: string;
+    email?: string;
+    email_verified?: boolean;
+  };
+
+  return {
+    provider: 'google',
+    providerUserId: claims.sub,
+    email: claims.email?.toLowerCase() ?? null,
+    emailVerified: claims.email_verified === true,
+  };
+}
+
+// GET /auth/github/callback
+async function githubProfile(req): Promise<SocialProfile | null> {
+  if (!(await checkState(req))) return null;
+
+  const tokens = await github.validateAuthorizationCode(req.query.code);
+  const headers = { Authorization: `Bearer ${tokens.accessToken()}`, 'User-Agent': 'my-app' };
+
+  const ghUser = await fetch('https://api.github.com/user', { headers }).then((r) => r.json());
+  // The profile email can be unverified or missing. Use the primary
+  // address only if GitHub marks it verified.
+  const emails: { email: string; primary: boolean; verified: boolean }[] =
+    await fetch('https://api.github.com/user/emails', { headers }).then((r) => r.json());
+  const primary = emails.find((e) => e.primary && e.verified);
+
+  return {
+    provider: 'github',
+    providerUserId: String(ghUser.id),
+    email: primary?.email.toLowerCase() ?? null,
+    emailVerified: Boolean(primary),
+  };
+}
+```
+
+## Deciding which user it is
+
+This is where account takeovers happen. Work through these cases in order:
+
+| Situation | What to do |
+|---|---|
+| This provider account is already linked | Sign in as the linked user |
+| A user has this email, **both** sides verified it | Link the provider to that user, then sign in |
+| A user has this email, but **your** side never verified it | Treat the provider sign-in as the real owner: link, remove the unverified password, end other sessions |
+| A user has this email, but the **provider** hasn't verified it | Refuse. Ask them to sign in with their password and link from settings |
+| No user has this email | Create a new user and link |
+
+The third row stops **pre-hijacking**. An attacker who knows the victim's email signs up with it and a password, and never verifies the email. Later the victim signs in with Google. If you simply linked Google to that account, the attacker's password would still work and they would share the account with the victim. Google has proved the victim owns the address, so the victim gets the account. Everything the unverified owner set up as a way back in is removed: the password, other provider links, passkeys and 2FA.
+
+The fourth row stops the reverse: a provider that lets users claim an email they don't own. Never link on an unverified email.
+
+```ts
+async function resolveSocialUser(p: SocialProfile) {
+  // 1. Already linked
+  const link = await db.oauthAccount.findUnique({
+    where: { provider_providerUserId: { provider: p.provider, providerUserId: p.providerUserId } },
+    include: { user: true },
+  });
+  if (link) return { user: link.user };
+
+  if (!p.email) return { error: 'no_email' };
+  const existing = await db.user.findUnique({ where: { email: p.email } });
+
+  if (existing) {
+    // 4. Provider hasn't verified the email: never link on it
+    if (!p.emailVerified) return { error: 'link_from_settings' };
+
+    // 3. Our side never verified the email: the provider sign-in wins.
+    // Remove every way in that the unverified owner could have added,
+    // not just the password: their own provider links, passkeys and 2FA.
+    if (!existing.emailVerifiedAt) {
+      const user = await db.$transaction(async (tx) => {
+        await tx.oauthAccount.deleteMany({ where: { userId: existing.id } });
+        await tx.passkey.deleteMany({ where: { userId: existing.id } });
+        await tx.oauthAccount.create({
+          data: { provider: p.provider, providerUserId: p.providerUserId, userId: existing.id },
+        });
+        return tx.user.update({
+          where: { id: existing.id },
+          data: {
+            emailVerifiedAt: new Date(),
+            password: null,                // the unverified password is gone
+            twoFactorEnabled: false,       // so is any 2FA they set up
+            totpSecret: null,
+            recoveryCodeHashes: null,
+            totpLastUsedCounter: null,
+            passwordChangedAt: new Date(), // ends sessions created before now
+          },
+        });
+      });
+      return { user };
+    }
+
+    // 2. Both sides verified: link and sign in
+    await db.oauthAccount.create({
+      data: { provider: p.provider, providerUserId: p.providerUserId, userId: existing.id },
+    });
+    return { user: existing };
+  }
+
+  // 5. New user
+  const user = await db.user.create({
+    data: {
+      email: p.email,
+      emailVerifiedAt: p.emailVerified ? new Date() : null,
+      password: null,
+      oauthAccounts: { create: { provider: p.provider, providerUserId: p.providerUserId } },
+    },
+  });
+  return { user };
+}
+```
+
+Setting `passwordChangedAt` only ends the attacker's existing sessions if `validateSession` checks it. See [Session invalidation](/security/session-invalidation/).
+
+Then finish the callback:
+
+```ts
+// GET /auth/google/callback
+export async function googleCallback(req, res) {
+  const profile = await googleProfile(req);
+  if (!profile) return res.status(400).send('Sign-in failed. Please try again.');
+
+  const result = await resolveSocialUser(profile);
+  if ('error' in result) {
+    return res.redirect(`/login?error=${result.error}`);
+  }
+
+  await auth().login(result.user);
+  return res.redirect('/dashboard');
+}
+```
+
+Don't count a social sign-in as a [recent confirmation](/guides/confirm-sensitive-actions/#counting-sign-in-as-a-confirmation). The provider may have signed the user in without asking for anything.
+
+## Linking a provider from settings
+
+A signed-in user can add Google or GitHub to their account from settings. This is also the way out for the "link from settings" case above.
+
+Linking adds a new way into the account, so require a [recent confirmation](/guides/confirm-sensitive-actions/) first. Then bind the flow to the user who started it, using a purpose-bound token in a cookie:
+
+```ts
+import { createTokenVerifier } from 'ideal-auth';
+
+const linkTokens = createTokenVerifier({
+  secret: process.env.IDEAL_AUTH_SECRET!,
+  purpose: 'oauth-link',
+  expiryMs: 10 * 60 * 1000,
+});
+
+// POST /settings/connections/google
+export async function startLinkGoogle(req, res) {
+  const gate = await requireRecentAuth();
+  if (!gate.ok) return res.status(gate.status).json(gate.body);
+
+  await cookieBridge.set('oauth_link', linkTokens.createToken(gate.userId), oauthCookie);
+  return startGoogle(req, res); // same redirect as sign-in
+}
+```
+
+In the callback, after getting the profile and before calling `resolveSocialUser()`, check for that cookie:
+
+```ts
+const linkToken = await cookieBridge.get('oauth_link');
+if (linkToken) {
+  await cookieBridge.delete('oauth_link');
+  const started = linkTokens.verifyToken(linkToken);
+  const currentUserId = await auth().id();
+
+  // The flow must finish as the same user who started it
+  if (!started || started.userId !== currentUserId) {
+    return res.redirect('/settings/connections?error=link_failed');
+  }
+
+  const taken = await db.oauthAccount.findUnique({
+    where: { provider_providerUserId: { provider: profile.provider, providerUserId: profile.providerUserId } },
+  });
+  if (taken && taken.userId !== currentUserId) {
+    // Never move a provider account from one user to another
+    return res.redirect('/settings/connections?error=already_linked');
+  }
+
+  if (!taken) {
+    await db.oauthAccount.create({
+      data: { provider: profile.provider, providerUserId: profile.providerUserId, userId: currentUserId },
+    });
+    await notifyUser(currentUserId, `${profile.provider} was connected to your account`);
+  }
+  return res.redirect('/settings/connections?linked=1');
+}
+```
+
+When linking from settings, the provider's email doesn't have to match the account's email. The user proved both identities in the same session: they are signed in and recently confirmed, and they just signed in at the provider.
+
+## Unlinking
+
+Never let a user remove their last way to sign in. Count everything that can sign them in:
+
+```ts
+// DELETE /settings/connections/:provider
+export async function unlink(req, res) {
+  const gate = await requireRecentAuth();
+  if (!gate.ok) return res.status(gate.status).json(gate.body);
+
+  const user = await db.user.findUnique({ where: { id: gate.userId } });
+  const links = await db.oauthAccount.count({ where: { userId: user.id } });
+  const passkeys = await db.passkey.count({ where: { userId: user.id } });
+  const methods = links + passkeys + (user.password ? 1 : 0);
+
+  if (methods <= 1) {
+    return res.status(400).json({
+      error: 'Add a password or another sign-in method before removing this one',
+    });
+  }
+
+  await db.oauthAccount.deleteMany({ where: { userId: user.id, provider: req.params.provider } });
+  await notifyUser(user.id, `${req.params.provider} was disconnected from your account`);
+  return res.json({ ok: true });
+}
+```
+
+## Adding a password to a social-only account
+
+There are two ways to do it, and both are fine.
+
+**Option 1: let them use "Forgot password".** The [password reset](/guides/password-reset/) flow already works for a user with no password: it emails a link to their verified address, and they choose a password. No new code is needed. Say so on the login page: "Signed up with Google? Use Forgot password to add a password."
+
+**Option 2: a "Set password" form in settings.** A social-only user has no password to confirm with, so [requireRecentAuth()](/guides/confirm-sensitive-actions/) asks them for an email code instead. Then set the password:
+
+```ts
+// POST /settings/password (no current password exists yet)
+export async function setInitialPassword(req, res) {
+  const gate = await requireRecentAuth();
+  if (!gate.ok) return res.status(gate.status).json(gate.body);
+
+  const user = await db.user.findUnique({ where: { id: gate.userId } });
+  if (user.password) {
+    return res.status(400).json({ error: 'Use change password instead' });
+  }
+
+  await db.user.update({
+    where: { id: user.id },
+    data: { password: await hash.make(req.body.password) },
+  });
+  await notifyUser(user.id, 'A password was added to your account');
+  return res.json({ ok: true });
+}
+```
+
+Both options prove the same thing, control of the email inbox. Once the user has a password, [confirmMethods()](/guides/confirm-sensitive-actions/#choosing-confirm-methods) offers it to them for future confirmations, unless they also have a passkey or 2FA.
+
+## Things never to do
+
+- **Don't match provider accounts by email.** Use the provider's user id.
+- **Don't link on an unverified email**, from the provider or from your own sign-up.
+- **Don't update the account's email from the provider.** If the user changes their Google email, keep yours; change it only through your own [confirmed](/guides/confirm-sensitive-actions/) email-change flow.
+- **Don't move a provider account between users.** If it's linked to someone else, refuse.
+- **Don't store provider access tokens unless you call the provider's API later.** If you do, encrypt them. See [Token refresh](/guides/token-refresh/).
+
+## Security checklist
+
+- `state` is checked on every callback, and PKCE is used where the provider supports it
+- Provider accounts are keyed on the provider's user id, with a unique `(provider, provider_user_id)`
+- Automatic linking requires a verified email on **both** sides
+- An unverified local account loses its password, other provider links, passkeys and 2FA when the verified owner signs in with a provider
+- Linking from settings requires a recent confirmation and is bound to the user who started it
+- A provider account linked to one user is never moved to another
+- Users can't unlink their last sign-in method
+- Social sign-in doesn't count as a recent confirmation
+- The user is notified whenever a provider is linked or unlinked, or a password is added

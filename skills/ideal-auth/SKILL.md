@@ -1734,6 +1734,43 @@ await auth().login(user, { remember: true });
 
 ---
 
+## Social Login (OAuth) & Account Linking
+
+ideal-auth doesn't talk to OAuth providers. Use Arctic (`bun add arctic`) for the exchange, then `auth().login(user)`.
+
+```ts
+import { Google, GitHub, generateState, generateCodeVerifier, decodeIdToken } from 'arctic';
+
+// Start: state (+ PKCE where supported) in 10-min httpOnly, sameSite 'lax' cookies
+const url = google.createAuthorizationURL(state, codeVerifier, ['openid', 'email', 'profile']);
+const ghUrl = github.createAuthorizationURL(state, ['read:user', 'user:email']); // no PKCE
+
+// Callback: compare state to the cookie, then
+const tokens = await google.validateAuthorizationCode(code, codeVerifier);
+const claims = decodeIdToken(tokens.idToken()) as { sub: string; email?: string; email_verified?: boolean };
+// GitHub: GET /user for the id; GET /user/emails and use only { primary: true, verified: true }
+```
+
+Schema: nullable `users.password`, `users.email_verified_at`, and `oauth_accounts(provider, provider_user_id, user_id)` with primary key `(provider, provider_user_id)`.
+
+**Which user a provider sign-in belongs to (in order):**
+1. `(provider, providerUserId)` already linked: sign in as that user.
+2. A user has the email and **both** sides verified it: link, sign in.
+3. A user has the email but **we** never verified it (pre-hijacking): the provider sign-in wins. In one transaction, remove the password, other provider links, passkeys and 2FA, mark the email verified, set `passwordChangedAt` (ends old sessions via `validateSession`), then link.
+4. A user has the email but the **provider** didn't verify it: refuse; tell them to sign in and link from settings.
+5. No such user: create one with `password: null`, then link.
+
+**Rules:**
+- Key provider accounts on the provider's stable id (`sub` / GitHub `id`), never the email. Never update the local email from the provider.
+- Linking from settings requires a recent confirmation (see Confirming Sensitive Actions). Bind the flow with `createTokenVerifier({ purpose: 'oauth-link' })` holding the user id in a cookie, and check it matches `auth().id()` in the callback. Never move a provider account that's linked to another user.
+- Unlinking: refuse if it would leave zero sign-in methods (provider links + passkeys + password).
+- Adding a password to a social-only account: the normal "Forgot password" flow works as-is, or a settings form gated by `requireRecentAuth()` (an email code for these users).
+- A social sign-in doesn't count as a recent confirmation. Notify the user on link, unlink and password added.
+
+Full guide: https://ramonmalcolm10.github.io/ideal-auth/guides/social-login/
+
+---
+
 ## Passkeys (WebAuthn)
 
 Passkeys use public-key cryptography for passwordless authentication. ideal-auth handles the session after verification — the WebAuthn protocol is handled by `@simplewebauthn/server` and `@simplewebauthn/browser`.
@@ -2208,6 +2245,8 @@ Before deploying, verify:
 - [ ] TOTP `counter` is persisted after each successful verification (replay protection), with a conditional update
 - [ ] Sensitive actions (email/password change, factor changes, account deletion, payouts) require a recent confirmation
 - [ ] Users with a passkey or 2FA can't confirm sensitive actions or disable 2FA with a password alone
+- [ ] OAuth: `state` checked on every callback; accounts keyed on the provider's user id; auto-link only when the email is verified on both sides
+- [ ] Users can't unlink their last sign-in method
 - [ ] Recovery codes are shown once, stored hashed
 - [ ] Post-login redirects are validated with `safeRedirect`
 - [ ] Error messages don't leak user existence ("Invalid email or password")
