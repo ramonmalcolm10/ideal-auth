@@ -404,7 +404,7 @@ For most applications, the encrypted cookie approach is simpler and faster. If y
 
 If you used Better Auth's `socialProviders` for OAuth login, you have users in the `accounts` table linked to OAuth providers. These users may not have a password.
 
-**Recommended approach:** Use [Arctic](https://arcticjs.dev) for OAuth. After verifying the OAuth token, look up the user via their `accounts` record and call `session.login(user)`:
+**Recommended approach:** Use [Arctic](https://arcticjs.dev) for OAuth. After verifying the OAuth token, look up the user via their `accounts` record and call `session.login(user)`. See [Social Login & Account Linking](/guides/social-login/) for the full flow and the linking rules:
 
 ```ts
 import { GitHub } from 'arctic';

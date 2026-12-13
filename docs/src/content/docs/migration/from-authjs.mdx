@@ -295,7 +295,7 @@ This guide walks through migrating an existing Auth.js (NextAuth.js) application
 
    **Option A: Keep Auth.js for OAuth only.** Remove the credentials provider from Auth.js and keep it exclusively for OAuth. Use ideal-auth for email/password login. Both can coexist — they use different session cookies.
 
-   **Option B: Switch to Arctic.** [Arctic](https://arcticjs.dev) is a lightweight OAuth 2.0 library that provides provider-specific helpers without the adapter/session layer. You handle the OAuth flow yourself and call `session.login(user)` with ideal-auth after verifying the OAuth token.
+   **Option B: Switch to Arctic.** [Arctic](https://arcticjs.dev) is a lightweight OAuth 2.0 library that provides provider-specific helpers without the adapter/session layer. You handle the OAuth flow yourself and call `session.login(user)` with ideal-auth after verifying the OAuth token. See [Social Login & Account Linking](/guides/social-login/).
 
    ```ts title="Example: GitHub OAuth with Arctic + ideal-auth"
    import { GitHub } from 'arctic';
