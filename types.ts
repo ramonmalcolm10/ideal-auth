@@ -41,6 +41,10 @@ export interface SessionPayload {
   exp: number;
   ttl: number;  // original maxAge in seconds — preserved across touches
   data?: Record<string, unknown>;
+  /** When the user last confirmed it's them (unix seconds). Set by `confirm()`. */
+  cat?: number;
+  /** Browser-session cookie (`remember: false`): reseals must not add a maxAge. */
+  ses?: true;
 }
 
 export interface LoginOptions {
@@ -203,6 +207,23 @@ export interface AuthInstance<TUser extends AnyUser = AnyUser> {
   check(): Promise<boolean>;
   user(): Promise<SessionUser<TUser> | null>;
   id(): Promise<string | null>;
+  /**
+   * Record that the signed-in user just proved it's them: with a password,
+   * passkey, 2FA code or email code. Use before sensitive actions such as
+   * changing the email, disabling 2FA or a payout.
+   *
+   * The time is stored inside the sealed session cookie, so it ends with the
+   * session: logout clears it, and a new `login()` starts without it. Doesn't
+   * extend the session. Throws if there is no valid session.
+   */
+  confirm(): Promise<void>;
+  /**
+   * True if the user called `confirm()` within `maxAgeMs` (default 15 minutes)
+   * in this session. Pass a shorter window for riskier actions.
+   */
+  isConfirmed(maxAgeMs?: number): Promise<boolean>;
+  /** Forget the confirmation, so the next sensitive action asks again. Keeps the session. */
+  clearConfirmation(): Promise<void>;
   /** Re-seal the session cookie with a fresh expiry. When autoTouch is disabled (default), only reseals past the halfway point. No database call needed. Does nothing if no valid session exists or if already resealed on this request. */
   touch(): Promise<void>;
 }

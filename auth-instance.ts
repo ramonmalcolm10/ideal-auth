@@ -13,6 +13,11 @@ import type {
 import { seal, unseal } from './session/seal.js';
 import { buildCookieOptions } from './session/cookie.js';
 
+const DEFAULT_CONFIRM_MAX_AGE_MS = 15 * 60 * 1000;
+// Tolerate a confirmation stamped slightly "in the future" by a server whose
+// clock runs ahead of this one; anything beyond that is not a recent confirm.
+const CLOCK_SKEW_MS = 60 * 1000;
+
 // Equalize attempt() timing between user-found and user-missing paths by always
 // running hash.verify(). The dummy hash is cached per HashInstance so repeated
 // misses match the cost of a real verify.
@@ -104,21 +109,26 @@ export function createAuthInstance<TUser extends AnyUser>(
 
   async function resealSession(session: SessionPayload): Promise<void> {
     didAutoTouch = true;
-    const ttl = session.ttl;
     const now = Math.floor(Date.now() / 1000);
-    const newPayload: SessionPayload = {
-      uid: session.uid,
-      iat: session.iat,  // preserve original issued-at for passwordChangedAt checks
-      exp: now + ttl,
-      ttl,
-      ...(session.data !== undefined && { data: session.data }),
-    };
+    await writePayload({
+      ...session, // keeps uid, iat (for passwordChangedAt checks), ttl, data, cat, ses
+      exp: now + session.ttl,
+    });
+  }
 
-    const sealed = await seal(newPayload, deps.secret);
-    const opts = buildCookieOptions(ttl, deps.cookieOptions);
-    await deps.cookie.set(deps.cookieName, sealed, opts);
-
-    cachedPayload = newPayload;
+  /** Seal and set an existing session's payload, keeping its cookie lifetime. */
+  async function writePayload(payload: SessionPayload): Promise<void> {
+    const sealed = await seal(payload, deps.secret);
+    // A browser-session cookie (remember: false) stays one: no maxAge.
+    const maxAge = payload.ses
+      ? undefined
+      : payload.exp - Math.floor(Date.now() / 1000);
+    await deps.cookie.set(
+      deps.cookieName,
+      sealed,
+      buildCookieOptions(maxAge, deps.cookieOptions),
+    );
+    cachedPayload = payload;
   }
 
   function pickSessionData(user: TUser): Record<string, unknown> | undefined {
@@ -146,6 +156,7 @@ export function createAuthInstance<TUser extends AnyUser>(
       exp: now + maxAge,
       ttl: maxAge,
       data: pickSessionData(user),
+      ...(options?.remember === false && { ses: true as const }),
     };
 
     const sealed = await seal(payload, deps.secret);
@@ -309,6 +320,26 @@ export function createAuthInstance<TUser extends AnyUser>(
     async id(): Promise<string | null> {
       const session = await readSession();
       return session?.uid ?? null;
+    },
+
+    async confirm(): Promise<void> {
+      const session = await readSession();
+      if (!session) throw new Error('confirm() requires a signed-in session');
+      await writePayload({ ...session, cat: Math.floor(Date.now() / 1000) });
+    },
+
+    async isConfirmed(maxAgeMs: number = DEFAULT_CONFIRM_MAX_AGE_MS): Promise<boolean> {
+      const session = await readSession();
+      if (!session?.cat) return false;
+      const ageMs = Date.now() - session.cat * 1000;
+      return ageMs >= -CLOCK_SKEW_MS && ageMs <= maxAgeMs;
+    },
+
+    async clearConfirmation(): Promise<void> {
+      const session = await readSession();
+      if (!session?.cat) return;
+      const { cat: _, ...rest } = session;
+      await writePayload(rest);
     },
 
     async touch(): Promise<void> {

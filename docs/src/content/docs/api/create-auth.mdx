@@ -284,6 +284,51 @@ const session = auth();
 const userId = await session.id();
 ```
 
+### confirm
+
+```typescript
+confirm(): Promise<void>
+```
+
+Records that the signed-in user just proved it's them, with a password, passkey, 2FA code or email code. Call it in your confirm routes, then check it with `isConfirmed()` before sensitive actions. See [Confirming Sensitive Actions](/guides/confirm-sensitive-actions/).
+
+The time is stored inside the sealed session cookie, so it ends with the session: `logout()` clears it, and a new `login()` starts without it. It doesn't extend the session. Throws if there is no valid session.
+
+```typescript
+// after verifying the user's password, passkey, 2FA code or email code
+await auth().confirm();
+```
+
+### isConfirmed
+
+```typescript
+isConfirmed(maxAgeMs?: number): Promise<boolean>
+```
+
+Returns `true` if `confirm()` was called in this session within `maxAgeMs` (default 15 minutes). Pass a shorter window for riskier actions. Returns `false` when signed out.
+
+```typescript
+if (!(await auth().isConfirmed(5 * 60 * 1000))) {
+  return res.status(403).json({ error: 'reauth_required' });
+}
+```
+
+### clearConfirmation
+
+```typescript
+clearConfirmation(): Promise<void>
+```
+
+Forgets the confirmation but keeps the session, so the next sensitive action asks again. Use it after a one-off action such as a payout.
+
+### touch
+
+```typescript
+touch(): Promise<void>
+```
+
+Re-seals the session cookie with a fresh expiry. See [Session extension](/configuration/).
+
 ---
 
 ## LoginOptions

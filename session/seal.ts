@@ -29,6 +29,8 @@ export async function unseal(
       exp: data.exp,
       ttl: (typeof data.ttl === 'number' && data.ttl > 0) ? data.ttl : (data.exp - data.iat),
       ...(data.data !== undefined && { data: data.data }),
+      ...(typeof data.cat === 'number' && { cat: data.cat }),
+      ...(data.ses === true && { ses: true as const }),
     };
   } catch {
     return null;
