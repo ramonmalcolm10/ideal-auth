@@ -127,6 +127,9 @@ const session = auth({ autoTouch: true });   // auto-extends session past halfwa
 | `user()` | `Promise<SessionUser<User> \| null>` | Get the authenticated user (read-only). `id` is always `string` — see [note on id types](#user-id-type). |
 | `id()` | `Promise<string \| null>` | Get the authenticated user's ID (read-only) |
 | `touch()` | `Promise<void>` | Extend session expiry. Reseals past halfway (`autoTouch: false`) or immediately (`autoTouch: true`). |
+| `confirm()` | `Promise<void>` | Record that the user just re-confirmed it's them (password, passkey, 2FA, email code). Stored in the session; ends with it. |
+| `isConfirmed(maxAgeMs?)` | `Promise<boolean>` | Did the user `confirm()` within `maxAgeMs` (default 15 min)? Guard sensitive actions with it. |
+| `clearConfirmation()` | `Promise<void>` | Forget the confirmation, keep the session |
 
 All login methods accept an optional `LoginOptions` object:
 

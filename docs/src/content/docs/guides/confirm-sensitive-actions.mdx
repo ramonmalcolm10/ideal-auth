@@ -5,7 +5,7 @@ description: Ask a signed-in user to prove it's still them before a sensitive ac
 
 A session cookie proves that someone signed in at some point. It doesn't prove the person at the keyboard right now is the account owner. Someone could be at an unlocked laptop, or hold a stolen session cookie. For actions that are hard to undo, ask the user to confirm it's them first. This is also called *step-up authentication*, *re-authentication* or *sudo mode*.
 
-ideal-auth doesn't need a dedicated feature for this. A purpose-bound [`createTokenVerifier`](/api/create-token-verifier/) token in a short-lived cookie records that the user recently confirmed. A guard checks it before each sensitive action.
+The session records it. After the user confirms, call [`auth().confirm()`](/api/create-auth/#confirm). Before a sensitive action, check [`auth().isConfirmed()`](/api/create-auth/#isconfirmed). The confirmation time is stored inside the sealed session cookie, so it belongs to the signed-in user and ends with their session.
 
 ## Which actions need it
 
@@ -24,65 +24,32 @@ Ordinary actions, such as editing a profile or posting content, don't need it. I
 
 1. A sensitive route calls `requireRecentAuth()`. If there's no recent confirmation, it responds `403` with `reauth_required` and a list of the methods this user can confirm with.
 2. The client shows a confirm dialog for those methods. The user confirms with a passkey, 2FA code, password or email code.
-3. The confirm route verifies it and sets a signed `reauth` cookie that's valid for 15 minutes.
+3. The confirm route verifies it and calls `auth().confirm()`. The confirmation counts for 15 minutes by default.
 4. The client retries the original request, which now passes.
 
 ## Setup
 
 ```ts title="lib/reauth.ts"
-import { createRateLimiter, createTokenVerifier } from 'ideal-auth';
+import { createRateLimiter } from 'ideal-auth';
 import { auth } from './auth';
-import { cookieBridge } from './cookies';
 import { db } from './db';
-
-const REAUTH_COOKIE = 'reauth';
-const REAUTH_TTL_MS = 15 * 60 * 1000; // 15 minutes
-
-const reauthTokens = createTokenVerifier({
-  secret: process.env.IDEAL_AUTH_SECRET!,
-  purpose: 'reauth', // tokens from other flows never verify here
-  expiryMs: REAUTH_TTL_MS,
-});
 
 // Counts failed confirmations per user, across every method.
 export const reauthLimiter = createRateLimiter({
   maxAttempts: 5,
   windowMs: 15 * 60 * 1000,
 });
-
-/** Record that this user just proved it's them. */
-export async function markConfirmed(userId: string) {
-  await cookieBridge.set(REAUTH_COOKIE, reauthTokens.createToken(String(userId)), {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'strict',
-    path: '/',
-    maxAge: REAUTH_TTL_MS / 1000,
-  });
-}
-
-/**
- * True if this user confirmed within `maxAgeMs`. Pass a shorter
- * `maxAgeMs` for riskier actions, e.g. 5 minutes before a payout.
- */
-export async function hasRecentConfirmation(userId: string, maxAgeMs = REAUTH_TTL_MS) {
-  const token = await cookieBridge.get(REAUTH_COOKIE);
-  if (!token) return false;
-
-  const result = reauthTokens.verifyToken(token);
-  return (
-    result !== null &&
-    result.userId === String(userId) && // a token from another account never counts
-    Date.now() - result.iatMs <= maxAgeMs
-  );
-}
-
-export async function clearConfirmation() {
-  await cookieBridge.delete(REAUTH_COOKIE);
-}
 ```
 
-The user id check matters. If someone signs out and a different person signs in on the same browser, the earlier person's confirmation doesn't carry over. Also call `clearConfirmation()` in your logout route.
+The session methods do the rest:
+
+| Method | What it does |
+|---|---|
+| `auth().confirm()` | Records that the user just proved it's them |
+| `auth().isConfirmed(maxAgeMs?)` | `true` if they confirmed within `maxAgeMs` (default 15 minutes) |
+| `auth().clearConfirmation()` | Forgets the confirmation and keeps the session |
+
+Because the confirmation lives in the session, `logout()` ends it, and a new `login()` starts without one. If someone signs out and a different person signs in on the same browser, the earlier confirmation doesn't carry over.
 
 ## Choosing confirm methods
 
@@ -123,7 +90,7 @@ export async function requireRecentAuth(options?: { maxAgeMs?: number }) {
     return { ok: false as const, status: 401, body: { error: 'unauthenticated' } };
   }
 
-  if (!(await hasRecentConfirmation(userId, options?.maxAgeMs))) {
+  if (!(await auth().isConfirmed(options?.maxAgeMs))) {
     return {
       ok: false as const,
       status: 403,
@@ -152,7 +119,7 @@ For the riskiest actions, ask for a fresh confirmation every time. Use a short `
 const gate = await requireRecentAuth({ maxAgeMs: 5 * 60 * 1000 });
 if (!gate.ok) return res.status(gate.status).json(gate.body);
 
-await clearConfirmation(); // the next payout asks again
+await auth().clearConfirmation(); // the next payout asks again
 await createPayout(gate.userId, req.body);
 ```
 
@@ -163,7 +130,7 @@ Every confirm route does the same four things:
 1. Load the user.
 2. Check the method is one `confirmMethods()` allows for them. Without this check, a user with 2FA could confirm with just a password.
 3. Rate limit per user.
-4. On success, call `markConfirmed()`.
+4. On success, call `auth().confirm()`.
 
 ```ts title="lib/reauth.ts (continued)"
 /** Shared start of every confirm route. */
@@ -186,7 +153,7 @@ export async function beginConfirm(method: ConfirmMethod) {
 
 export async function finishConfirm(userId: string) {
   await reauthLimiter.reset(`reauth:${userId}`);
-  await markConfirmed(userId);
+  await auth().confirm();
 }
 ```
 
@@ -340,7 +307,7 @@ These users have no password, so something else has to stand in for it.
 
 ## Counting sign-in as a confirmation
 
-A user who has just signed in shouldn't be asked to confirm straight away. Call `markConfirmed()` right after `auth().login()` in your password, passkey and 2FA login routes.
+A user who has just signed in shouldn't be asked to confirm straight away. Call `auth().confirm()` right after `auth().login()` in your password, passkey and 2FA login routes.
 
 **Don't** call it after social login. The provider may have signed them in without asking for anything, as described above.
 
@@ -373,7 +340,6 @@ async function sensitiveFetch(input: RequestInfo, init?: RequestInit) {
 
 ## Security checklist
 
-- The `reauth` token is checked against the signed-in user's id
 - Confirm routes only accept methods `confirmMethods()` returns for that user
 - Users with a passkey or 2FA can't confirm with a password alone
 - Failed confirmations are rate limited per user
@@ -381,4 +347,4 @@ async function sensitiveFetch(input: RequestInfo, init?: RequestInit) {
 - TOTP confirmations spend the same replay counter as login
 - Email codes use their own `purpose` and are consumed with a conditional update
 - Social login doesn't count as a confirmation
-- Logout clears the `reauth` cookie
+- One-off actions such as payouts call `clearConfirmation()` after use

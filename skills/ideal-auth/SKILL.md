@@ -160,6 +160,9 @@ Key rules:
 | `user()` | `Promise<TUser \| null>` | Get the authenticated user (from DB with `resolveUser`, or from cookie with `sessionFields`) |
 | `id()` | `Promise<string \| null>` | Get the authenticated user's ID |
 | `touch()` | `Promise<void>` | Re-seal the session cookie with a fresh expiry. No database call needed. |
+| `confirm()` | `Promise<void>` | Record a step-up confirmation (password, passkey, 2FA, email code) in the session. Ends with the session. Throws if signed out. |
+| `isConfirmed(maxAgeMs?)` | `Promise<boolean>` | Confirmed within `maxAgeMs` (default 15 min)? Guard sensitive actions with it. |
+| `clearConfirmation()` | `Promise<void>` | Forget the confirmation, keep the session (e.g. after a payout) |
 
 #### LoginOptions
 
@@ -1691,20 +1694,20 @@ export async function loginAction(formData: FormData) {
 
 ### Confirming Sensitive Actions (step-up / reauth)
 
-Require a recent confirmation before changing email or password, adding or removing factors, viewing recovery codes, creating API tokens, deleting the account, or moving money. Record it in a short-lived purpose-bound token cookie, tied to the user id:
+Require a recent confirmation before changing email or password, adding or removing factors, viewing recovery codes, creating API tokens, deleting the account, or moving money. The session records it (2.2+):
 
 ```typescript
-const reauthTokens = createTokenVerifier({ secret, purpose: 'reauth', expiryMs: 15 * 60_000 });
-
 // After a successful confirmation (and after password/passkey/2FA login):
-await cookieBridge.set('reauth', reauthTokens.createToken(String(userId)), {
-  httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: 15 * 60,
-});
+await auth().confirm();
 
-// Guard: 403 { error: 'reauth_required', methods } when this is false
-const r = reauthTokens.verifyToken((await cookieBridge.get('reauth')) ?? '');
-const confirmed = r !== null && r.userId === String(userId) && Date.now() - r.iatMs <= maxAgeMs;
+// Guard: 401 when signed out; 403 { error: 'reauth_required', methods } when this is false
+if (!(await auth().isConfirmed(15 * 60_000))) { /* ... */ }
+
+// One-off actions (payouts): use a short window, then
+await auth().clearConfirmation();
 ```
+
+The confirmation lives in the sealed session cookie: it's bound to the session's user, `logout()` ends it, and a new `login()` starts without it. No extra cookie or token.
 
 Rules:
 - **Methods:**
@@ -1715,7 +1718,7 @@ Rules:
 - Passkey confirmation: `userVerification: 'required'`, and the passkey must belong to the signed-in user.
 - TOTP confirmation spends the same replay counter as login.
 - Social login does not count as a confirmation. Redirecting to the provider again usually signs the user straight back in. OIDC `prompt=login`/`max_age` + `auth_time` works only on some providers.
-- Email changes are confirmed at the current address. For money movement, confirm every time (short `maxAgeMs`, then clear the cookie). Clear the cookie on logout.
+- Email changes are confirmed at the current address. For money movement, confirm every time (short `maxAgeMs`, then `clearConfirmation()`).
 
 Full guide: https://ramonmalcolm10.github.io/ideal-auth/guides/confirm-sensitive-actions/
 
