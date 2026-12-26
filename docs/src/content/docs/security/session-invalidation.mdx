@@ -8,7 +8,7 @@ By default, ideal-auth uses stateless encrypted cookies for sessions. There is n
 The tradeoff: you cannot "delete" a session by removing a row from a database. This page covers practical patterns for session invalidation when you need it.
 
 <Aside type="note">
-  To list devices or sign out one of them, keep sessions in your database with [`sessionStore`](/guides/database-sessions/) (2.3+). Deleting a row then ends that session, and you don't need the patterns below.
+  To list devices or sign out one of them, keep sessions in your database with [`session.store`](/guides/database-sessions/) (2.3+). Deleting a row then ends that session, and you don't need the patterns below.
 </Aside>
 
 ---
@@ -407,5 +407,5 @@ Stateless sessions trade revocation capability for simplicity and scalability. W
 
 1. **Most apps**: Add `passwordChangedAt` to your user model. Password change = all sessions invalid.
 2. **More control**: Add `sessionVersion` and a bump timestamp. Invalidate at will.
-3. **Per-device control**: [Database sessions](/guides/database-sessions/) with `sessionStore`. Or a token blacklist in Redis if you want to keep cookie sessions.
+3. **Per-device control**: [Database sessions](/guides/database-sessions/) with `session.store`. Or a token blacklist in Redis if you want to keep cookie sessions.
 4. **Nuclear option**: Rotate `IDEAL_AUTH_SECRET`. All users, all sessions, immediately.

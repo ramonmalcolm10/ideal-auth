@@ -308,7 +308,7 @@ ideal-auth uses stateless encrypted cookies. This means:
 
 If you need **instant, guaranteed revocation** across all domains, use [database sessions](/guides/database-sessions/):
 
-1. Configure `sessionStore`, with a custom column for the provider's session id (`sid` in the ID token)
+1. Configure `session.store`, with a custom column for the provider's session id (`sid` in the ID token)
 2. Pass it at login: `auth().login(user, { session: { providerSid } })`
 3. When the provider reports a logout, verify its logout token and delete the rows with that `providerSid`
 

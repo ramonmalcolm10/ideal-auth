@@ -1,13 +1,13 @@
 ---
 title: Database Sessions
-description: Keep sessions in your own table with sessionStore. Add custom columns, list a user's devices, sign out one or all of them, and limit concurrent logins.
+description: Keep sessions in your own table with session.store. Add custom columns, list a user's devices, sign out one or all of them, and limit concurrent logins.
 ---
 
 By default the encrypted cookie *is* the session, and nothing is stored on the server. That's fast, but you can't list a user's devices or sign one of them out.
 
-With `sessionStore`, sessions live in your database instead. You provide four functions and ideal-auth calls them at the right time, the same way it calls `resolveUser`. You don't write anything extra after `login()` or `logout()`.
+With `session.store`, sessions live in your database instead. You provide four functions and ideal-auth calls them at the right time, the same way it calls `resolveUser`. You don't write anything extra after `login()` or `logout()`.
 
-| | Cookie sessions (default) | `sessionStore` |
+| | Cookie sessions (default) | `session.store` |
 |---|---|---|
 | Session is stored in | The encrypted cookie | Your database |
 | Cookie holds | User id, times, any `sessionFields` | The session id and the cookie's lifetime, encrypted |
@@ -54,20 +54,22 @@ export const auth = createAuth({
     select: { id: true, email: true, name: true },
   }),
 
-  sessionStore: {
-    async create(session, extra?: { loginMethod?: string }) {
-      const h = await headers();
-      await db.session.create({
-        data: {
-          ...session, // id, userId, createdAt, expiresAt
-          userAgent: h.get('user-agent'),
-          ...extra,
-        },
-      });
+  session: {
+    store: {
+      async create(session, extra?: { loginMethod?: string }) {
+        const h = await headers();
+        await db.session.create({
+          data: {
+            ...session, // id, userId, createdAt, expiresAt
+            userAgent: h.get('user-agent'),
+            ...extra,
+          },
+        });
+      },
+      find: (id: string) => db.session.findUnique({ where: { id } }),
+      update: (id, changes) => db.session.updateMany({ where: { id }, data: changes }),
+      delete: (id) => db.session.deleteMany({ where: { id } }),
     },
-    find: (id: string) => db.session.findUnique({ where: { id } }),
-    update: (id, changes) => db.session.updateMany({ where: { id }, data: changes }),
-    delete: (id) => db.session.deleteMany({ where: { id } }),
   },
 });
 ```
@@ -85,7 +87,7 @@ With Prisma, use `updateMany` and `deleteMany`: `update` and `delete` throw when
 
 If your columns have other names, rename them in `create`, `find` and `update`.
 
-`sessionStore` needs `resolveUser`. It can't be combined with `sessionFields`, which keeps user data in the cookie.
+`session.store` needs `resolveUser`. It can't be combined with `sessionFields`, which keeps user data in the cookie.
 
 ## Add your own columns
 

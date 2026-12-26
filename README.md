@@ -104,7 +104,7 @@ const session = auth({ autoTouch: true });   // auto-extends session past halfwa
 | `resolveUser` | `(id: string) => Promise<User \| null \| undefined>` | Yes (unless `sessionFields` is provided) | — |
 | `sessionFields` | `(keyof User & string)[]` | Yes (unless `resolveUser` is provided) | — |
 | `validateSession` | `(session: SessionInfo) => boolean \| Promise<boolean>` | No | — . Server-side revocation check, run once per request on the first session read. See [Revoking sessions](#revoking-sessions-log-out-everywhere). |
-| `sessionStore` | `{ create, find, update, delete }` | No | — . Keep sessions in your database. All four functions are required, along with `resolveUser`. |
+| `session.store` | `{ create, find, update, delete }` | No | — . Keep sessions in your database. All four functions are required, along with `resolveUser`. |
 | `hash` | `HashInstance` | No | — |
 | `resolveUserByCredentials` | `(creds: Record<string, any>) => Promise<AnyUser \| null \| undefined>` | No | — |
 | `credentialKey` | `string` | No | `'password'` |
@@ -130,7 +130,7 @@ const session = auth({ autoTouch: true });   // auto-extends session past halfwa
 | `touch()` | `Promise<void>` | Extend session expiry. Reseals past halfway (`autoTouch: false`) or immediately (`autoTouch: true`). |
 | `confirm()` | `Promise<void>` | Record that the user just re-confirmed it's them (password, passkey, 2FA, email code). Stored in the session; ends with it. |
 | `isConfirmed(maxAgeMs?)` | `Promise<boolean>` | Did the user `confirm()` within `maxAgeMs` (default 15 min)? Guard sensitive actions with it. |
-| `session()` | `Promise<TSession \| null>` | The current `sessionStore` row, with your own columns. Throws without a `sessionStore`. |
+| `session()` | `Promise<TSession \| null>` | The current `session.store` row, with your own columns. Throws without a `session.store`. |
 | `hasSessionCookie()` | `Promise<boolean>` | Is there a genuine, unexpired cookie? No database lookup, and doesn't see revocation. For early redirects in middleware only. |
 | `clearConfirmation()` | `Promise<void>` | Forget the confirmation, keep the session |
 
@@ -591,7 +591,7 @@ Sessions are **stateless, encrypted cookies** powered by iron-session (AES-256-C
 
 No session IDs. No server-side storage. The encrypted cookie *is* the session.
 
-To list devices, sign one out or limit concurrent logins, provide a `sessionStore` and sessions live in your database instead. See [Database sessions](https://ramonmalcolm10.github.io/ideal-auth/guides/database-sessions/).
+To list devices, sign one out or limit concurrent logins, provide a `session.store` and sessions live in your database instead. See [Database sessions](https://ramonmalcolm10.github.io/ideal-auth/guides/database-sessions/).
 
 ---
 

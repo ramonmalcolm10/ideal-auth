@@ -34,7 +34,7 @@ function getDummyHash(hash: HashInstance): Promise<string> {
   return p;
 }
 
-/** The session as this module works with it. `sid` is set only with a sessionStore. */
+/** The session as this module works with it. `sid` is set only with a session.store. */
 type ActiveSession = SessionPayload & { sid?: string };
 
 const toSeconds = (value: Date | string) => Math.floor(new Date(value).getTime() / 1000);
@@ -52,7 +52,7 @@ interface AuthInstanceDeps<
   cookieOptions: ConfigurableCookieOptions;
   autoTouch: boolean;
   validateSession?: (session: SessionInfo) => boolean | Promise<boolean>;
-  sessionStore?: SessionStore<TSession, TExtra>;
+  store?: SessionStore<TSession, TExtra>;
   resolveUser?: (id: string) => Promise<TUser | null | undefined>;
   sessionFields?: (keyof TUser & string)[];
   hash?: HashInstance;
@@ -71,7 +71,7 @@ export function createAuthInstance<
 >(
   deps: AuthInstanceDeps<TUser, TSession, TExtra>,
 ): AuthInstance<TUser, TSession, TExtra> {
-  const store = deps.sessionStore;
+  const { store } = deps;
   let cachedPayload: ActiveSession | null | undefined;
   // The store's own row for session(). undefined = not loaded, or changed since.
   let cachedRow: TSession | null | undefined;
@@ -256,7 +256,7 @@ export function createAuthInstance<
   ): Promise<void> {
     validateSecret();
     if (options?.session !== undefined && !store) {
-      throw new Error('login({ session }) requires sessionStore');
+      throw new Error('login({ session }) requires session.store');
     }
     const maxAge = options?.remember ? deps.rememberMaxAge : deps.maxAge;
     const now = Math.floor(Date.now() / 1000);
@@ -276,7 +276,9 @@ export function createAuthInstance<
         {
           id: payload.sid,
           userId: payload.uid,
-          createdAt: new Date(payload.iat * 1000),
+          // Full precision, unlike iat: session limits sort by this, and logins
+          // in the same second must not tie.
+          createdAt: new Date(),
           expiresAt: new Date(payload.exp * 1000),
         },
         options?.session,
@@ -447,7 +449,7 @@ export function createAuthInstance<
     },
 
     async session(): Promise<TSession | null> {
-      if (!store) throw new Error('session() requires sessionStore');
+      if (!store) throw new Error('session() requires session.store');
       const session = await readSession();
       if (!session?.sid) return null;
       cachedRow ??= (await store.find(session.sid)) ?? null;

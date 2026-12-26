@@ -32,6 +32,7 @@ export type {
   ConfigurableCookieOptions,
   CookieOptions,
   SessionPayload,
+  SessionConfig,
   SessionStore,
   StoredSession,
   NewSession,

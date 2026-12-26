@@ -78,6 +78,7 @@ Optional session configuration. The defaults work well for most applications.
 - **`maxAge`** — Lifetime of the session cookie in seconds. Used when `remember` is not specified in login options.
 - **`rememberMaxAge`** — Lifetime of the session cookie in seconds when `remember: true` is passed to login.
 - **`cookie`** — Partial cookie options merged with the defaults. You can override `sameSite`, `path`, `domain`, and `secure`. The `httpOnly` flag is always forced to `true` and cannot be overridden.
+- **`store`** — Keeps sessions in your database instead of the cookie. Provide all four functions: `create`, `find`, `update` and `delete`. Requires `resolveUser`. Since 2.3.0. See [Database sessions](/guides/database-sessions/).
 
 ### resolveUser
 
@@ -88,10 +89,6 @@ resolveUser: async (id) => {
   return db.user.findUnique({ where: { id } });
 }
 ```
-
-### sessionStore
-
-Keeps sessions in your database instead of the cookie. Provide all four functions: `create`, `find`, `update` and `delete`. Requires `resolveUser`. Since 2.3.0. See [Database sessions](/guides/database-sessions/).
 
 ### resolveUserByCredentials
 
@@ -294,7 +291,7 @@ const userId = await session.id();
 auth().session(): Promise<TSession | null>
 ```
 
-Returns the current row from `sessionStore.find`, including your own columns, or `null` when signed out. Throws if no `sessionStore` is configured. Since 2.3.0.
+Returns the current row from `session.store.find`, including your own columns, or `null` when signed out. Throws if no `session.store` is configured. Since 2.3.0.
 
 ### hasSessionCookie
 
@@ -360,7 +357,7 @@ interface LoginOptions {
 }
 ```
 
-`session` passes your own columns to [`sessionStore.create`](/guides/database-sessions/#add-your-own-columns), and throws if there is no `sessionStore`.
+`session` passes your own columns to [`session.store.create`](/guides/database-sessions/#add-your-own-columns), and throws if there is no `session.store`.
 
 `remember` controls the lifetime of the session cookie set during login.
 

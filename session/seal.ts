@@ -2,7 +2,7 @@ import { sealData, unsealData } from 'iron-session';
 import type { SessionPayload } from '../types.js';
 
 /**
- * Cookie contents when a `sessionStore` is configured: which session this is
+ * Cookie contents when a `session.store` is configured: which session this is
  * and how long the cookie lasts. Everything about the user is in the store.
  */
 export interface SessionPointer {

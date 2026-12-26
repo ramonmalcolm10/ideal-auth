@@ -45,16 +45,16 @@ export function createAuth<
   }
 
   // Widened: the types forbid this pairing, but plain JS callers can write it.
-  const sessionStore = config.sessionStore as SessionStore<TSession, TExtra> | undefined;
-  if (sessionStore) {
+  const store = config.session?.store as SessionStore<TSession, TExtra> | undefined;
+  if (store) {
     if (config.sessionFields) {
-      throw new Error('sessionStore requires resolveUser — it cannot be used with sessionFields');
+      throw new Error('session.store requires resolveUser — it cannot be used with sessionFields');
     }
     const missing = (['create', 'find', 'update', 'delete'] as const).filter(
-      (name) => typeof sessionStore[name] !== 'function',
+      (name) => typeof store[name] !== 'function',
     );
     if (missing.length > 0) {
-      throw new Error(`sessionStore is missing: ${missing.join(', ')}`);
+      throw new Error(`session.store is missing: ${missing.join(', ')}`);
     }
   }
 
@@ -70,7 +70,7 @@ export function createAuth<
       cookieOptions: config.session?.cookie ?? {},
       autoTouch: options?.autoTouch ?? configAutoTouch,
       validateSession: config.validateSession,
-      sessionStore,
+      store,
       resolveUser: config.resolveUser,
       sessionFields: config.sessionFields,
       hash: config.hash,

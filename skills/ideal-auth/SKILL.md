@@ -162,7 +162,7 @@ Key rules:
 | `touch()` | `Promise<void>` | Re-seal the session cookie with a fresh expiry. No database call needed. |
 | `confirm()` | `Promise<void>` | Record a step-up confirmation (password, passkey, 2FA, email code) in the session. Ends with the session. Throws if signed out. |
 | `isConfirmed(maxAgeMs?)` | `Promise<boolean>` | Confirmed within `maxAgeMs` (default 15 min)? Guard sensitive actions with it. |
-| `session()` | `Promise<TSession \| null>` | The current `sessionStore` row, with your own columns. Throws without a `sessionStore`. |
+| `session()` | `Promise<TSession \| null>` | The current `session.store` row, with your own columns. Throws without a `session.store`. |
 | `hasSessionCookie()` | `Promise<boolean>` | Is there a genuine, unexpired cookie? No database lookup, and doesn't see revocation. For early redirects in middleware only. |
 | `clearConfirmation()` | `Promise<void>` | Forget the confirmation, keep the session (e.g. after a payout) |
 
@@ -1748,19 +1748,21 @@ For irreversible or high-value actions (deleting a production database, full-acc
 - Canonical JSON = sorted keys; no floats (amounts as strings or minor units).
 - Limitation: the passkey prompt shows only the site, not the action, so XSS could swap what's displayed. Keep a strict CSP.
 
-### Database Sessions (`sessionStore`, 2.3+)
+### Database Sessions (`session.store`, 2.3+)
 
 Use when the app needs a device list, per-device sign-out, concurrent login limits, or custom session columns. Otherwise keep the default cookie sessions. Guide: /guides/database-sessions/
 
 ```ts
 createAuth({
   secret, cookie, resolveUser, // resolveUser required; not compatible with sessionFields
-  sessionStore: {              // all four required
-    // session = { id, userId, createdAt, expiresAt }; extra = login(user, { session: extra })
-    create: (session, extra?: { loginMethod?: string }) => db.session.create({ data: { ...session, ...extra } }),
-    find: (id: string) => db.session.findUnique({ where: { id } }), // null = signed out
-    update: (id, changes) => db.session.updateMany({ where: { id }, data: changes }), // { expiresAt?, confirmedAt? }
-    delete: (id) => db.session.deleteMany({ where: { id } }),
+  session: {
+    store: {              // all four required
+      // session = { id, userId, createdAt, expiresAt }; extra = login(user, { session: extra })
+      create: (session, extra?: { loginMethod?: string }) => db.session.create({ data: { ...session, ...extra } }),
+      find: (id: string) => db.session.findUnique({ where: { id } }), // null = signed out
+      update: (id, changes) => db.session.updateMany({ where: { id }, data: changes }), // { expiresAt?, confirmedAt? }
+      delete: (id) => db.session.deleteMany({ where: { id } }),
+    },
   },
 });
 ```

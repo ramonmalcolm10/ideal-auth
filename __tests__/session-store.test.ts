@@ -54,14 +54,14 @@ function setup(session: Record<string, unknown> = {}, extra: Record<string, unkn
   const cookie = bridge();
   const store = new MemoryStore();
   const auth = createAuth<User, Row, Extra>({
-    secret: SECRET, cookie, session, sessionStore: store,
+    secret: SECRET, cookie, session: { ...session, store },
     resolveUser: async (id) => (id === alice.id ? alice : null),
     ...extra,
   });
   return { cookie, store, auth };
 }
 
-describe('sessionStore', () => {
+describe('session.store', () => {
   let t: ReturnType<typeof setup>;
   beforeEach(() => { setSystemTime(T0); t = setup(); });
   afterEach(() => setSystemTime());
@@ -73,6 +73,13 @@ describe('sessionStore', () => {
     expect(onlyRow()).toMatchObject({ userId: '1', createdAt: T0, loginMethod: 'google' });
     expect(onlyRow().expiresAt).toEqual(new Date(T0.getTime() + 7 * DAY));
     expect((await t.auth().user())?.email).toBe(alice.email);
+  });
+
+  it('createdAt keeps milliseconds, so logins in the same second can be ordered', async () => {
+    at(123);
+    await t.auth().login(alice);
+    expect(onlyRow().createdAt.getMilliseconds()).toBe(123);
+    expect(await t.auth().check()).toBe(true);
   });
 
   it('the cookie holds the id and its lifetime, nothing about the user', async () => {
@@ -249,14 +256,14 @@ describe('sessionStore', () => {
 
   it('requires all four functions, and resolveUser', () => {
     const base = { secret: SECRET, cookie: bridge() };
-    expect(() => createAuth({ ...base, resolveUser: async () => alice, sessionStore: { create() {}, find: () => null } } as never))
-      .toThrow('sessionStore is missing: update, delete');
-    expect(() => createAuth({ ...base, sessionFields: ['email'], sessionStore: t.store } as never))
-      .toThrow('sessionStore requires resolveUser');
+    expect(() => createAuth({ ...base, resolveUser: async () => alice, session: { store: { create() {}, find: () => null } } } as never))
+      .toThrow('session.store is missing: update, delete');
+    expect(() => createAuth({ ...base, sessionFields: ['email'], session: { store: t.store } } as never))
+      .toThrow('session.store requires resolveUser');
   });
 });
 
-describe('without a sessionStore', () => {
+describe('without a session.store', () => {
   const make = (extra: Record<string, unknown> = {}) => {
     const cookie = bridge();
     return createAuth<User>({ secret: SECRET, cookie, resolveUser: async () => alice, ...extra });
@@ -271,8 +278,8 @@ describe('without a sessionStore', () => {
 
   it('session() and login({ session }) throw instead of being ignored', async () => {
     const auth = make();
-    await expect(auth().session()).rejects.toThrow('requires sessionStore');
-    await expect(auth().login(alice, { session: { a: 1 } })).rejects.toThrow('requires sessionStore');
+    await expect(auth().session()).rejects.toThrow('requires session.store');
+    await expect(auth().login(alice, { session: { a: 1 } })).rejects.toThrow('requires session.store');
   });
 
   it('parallel calls all wait for validateSession', async () => {
@@ -290,11 +297,11 @@ async function _types() {
   const auth = createAuth({
     secret: SECRET, cookie: bridge(),
     resolveUser: async (_id: string) => alice as User | null,
-    sessionStore: {
+    session: { store: {
       create: async (_s: NewSession, _extra?: { loginMethod?: string }) => {},
       find: async (_id: string) => null as Row | null,
       update: async () => {}, delete: async () => {},
-    },
+    } },
   });
   const device: string | undefined = (await auth().session())?.device;
   await auth().login(alice, { session: { loginMethod: 'google' } });
