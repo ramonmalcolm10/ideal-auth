@@ -47,8 +47,58 @@ export interface SessionPayload {
   ses?: true;
 }
 
-export interface LoginOptions {
+export interface LoginOptions<TExtra = Record<string, unknown>> {
   remember?: boolean;
+  /**
+   * Extra columns for this session, passed as the second argument to
+   * `sessionStore.create`. Requires `sessionStore`.
+   */
+  session?: TExtra;
+}
+
+/** What ideal-auth gives `sessionStore.create`. Save all of it, under any column names. */
+export interface NewSession {
+  /** Random UUID. Not a secret: the cookie holds it encrypted, so knowing it isn't enough to sign in. */
+  id: string;
+  userId: string;
+  createdAt: Date;
+  expiresAt: Date;
+}
+
+/**
+ * What `sessionStore.find` must return, plus any columns of your own.
+ * ISO strings are accepted for stores that serialize dates, such as Redis.
+ */
+export interface StoredSession {
+  userId: string | number;
+  createdAt: Date | string;
+  expiresAt: Date | string;
+  /** Needed only if you use `confirm()`. Without it, `isConfirmed()` is always false on later requests. */
+  confirmedAt?: Date | string | null;
+}
+
+/** Only the fields being changed are present. */
+export interface SessionChanges {
+  expiresAt?: Date;
+  confirmedAt?: Date | null;
+}
+
+/**
+ * Keeps sessions in your database. You provide the queries; ideal-auth calls
+ * them on login, logout, reads, `touch()` and `confirm()`. All four are required.
+ */
+export interface SessionStore<
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+> {
+  /** Insert the session. `extra` is what the caller passed as `login(user, { session })`. Throwing fails the login. */
+  create(session: NewSession, extra?: TExtra): unknown;
+  /** Return the session, or null if it doesn't exist. No row means signed out. */
+  find(id: string): Promise<TSession | null | undefined> | TSession | null | undefined;
+  /** Update an existing session. Must not create one: it may have been revoked meanwhile. */
+  update(id: string, changes: SessionChanges): unknown;
+  /** Delete the session. Must not throw if it's already gone. */
+  delete(id: string): unknown;
 }
 
 /**
@@ -146,8 +196,17 @@ interface AuthConfigBase<TUser extends AnyUser> {
  * It should NOT include sensitive fields like password.
  * `resolveUserByCredentials` can return any shape (it only needs id + password field for verification).
  */
-export interface AuthConfigWithResolveUser<TUser extends AnyUser> extends AuthConfigBase<TUser> {
+export interface AuthConfigWithResolveUser<
+  TUser extends AnyUser,
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+> extends AuthConfigBase<TUser> {
   resolveUser: (id: string) => Promise<TUser | null | undefined>;
+  /**
+   * Keep sessions in your database instead of the cookie. The cookie then
+   * identifies the session and every session read calls `find`.
+   */
+  sessionStore?: SessionStore<TSession, TExtra>;
   /** Cannot use `sessionFields` together with `resolveUser`. */
   sessionFields?: never;
 }
@@ -173,10 +232,16 @@ export interface AuthConfigWithSessionFields<
   /** Cannot use `resolveUser` together with `sessionFields`. */
   resolveUser?: never;
   sessionFields: K[];
+  /** `sessionStore` needs `resolveUser`: the cookie no longer carries user fields. */
+  sessionStore?: never;
 }
 
-export type AuthConfig<TUser extends AnyUser = AnyUser> =
-  | AuthConfigWithResolveUser<TUser>
+export type AuthConfig<
+  TUser extends AnyUser = AnyUser,
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+> =
+  | AuthConfigWithResolveUser<TUser, TSession, TExtra>
   | AuthConfigWithSessionFields<TUser>;
 
 export interface AuthFactoryOptions {
@@ -188,10 +253,14 @@ export interface HashConfig {
   rounds?: number;
 }
 
-export interface AuthInstance<TUser extends AnyUser = AnyUser> {
-  login(user: TUser, options?: LoginOptions): Promise<void>;
-  loginById(id: string, options?: LoginOptions): Promise<void>;
-  attempt(credentials: Record<string, any>, options?: LoginOptions): Promise<boolean>;
+export interface AuthInstance<
+  TUser extends AnyUser = AnyUser,
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+> {
+  login(user: TUser, options?: LoginOptions<TExtra>): Promise<void>;
+  loginById(id: string, options?: LoginOptions<TExtra>): Promise<void>;
+  attempt(credentials: Record<string, any>, options?: LoginOptions<TExtra>): Promise<boolean>;
   /**
    * Same work as `attempt()`, but returns why it failed instead of discarding
    * it — no second lookup, because the resolve already happened.
@@ -201,18 +270,28 @@ export interface AuthInstance<TUser extends AnyUser = AnyUser> {
    */
   attemptWithReason(
     credentials: Record<string, any>,
-    options?: LoginOptions,
+    options?: LoginOptions<TExtra>,
   ): Promise<AttemptResult>;
   logout(): Promise<void>;
   check(): Promise<boolean>;
   user(): Promise<SessionUser<TUser> | null>;
   id(): Promise<string | null>;
+  /** The current row from `sessionStore.find`, with your own columns. Throws without a `sessionStore`. */
+  session(): Promise<TSession | null>;
+  /**
+   * True if the browser sent a genuine, unexpired session cookie. Never
+   * queries a database or calls `validateSession`, so it stays true for a
+   * session that was revoked. Use it for cheap redirects in middleware; use
+   * `check()` or `user()` to protect data.
+   */
+  hasSessionCookie(): Promise<boolean>;
   /**
    * Record that the signed-in user just proved it's them: with a password,
    * passkey, 2FA code or email code. Use before sensitive actions such as
    * changing the email, disabling 2FA or a payout.
    *
-   * The time is stored inside the sealed session cookie, so it ends with the
+   * The time is stored with the session (in the sealed cookie, or through
+   * `sessionStore.update`), so it ends with the
    * session: logout clears it, and a new `login()` starts without it. Doesn't
    * extend the session. Throws if there is no valid session.
    */
@@ -224,7 +303,7 @@ export interface AuthInstance<TUser extends AnyUser = AnyUser> {
   isConfirmed(maxAgeMs?: number): Promise<boolean>;
   /** Forget the confirmation, so the next sensitive action asks again. Keeps the session. */
   clearConfirmation(): Promise<void>;
-  /** Re-seal the session cookie with a fresh expiry. When autoTouch is disabled (default), only reseals past the halfway point. No database call needed. Does nothing if no valid session exists or if already resealed on this request. */
+  /** Renew the session's expiry. With a `sessionStore`, also calls `update`. When autoTouch is disabled (default), only reseals past the halfway point. Does nothing if no valid session exists or if already resealed on this request. */
   touch(): Promise<void>;
 }
 

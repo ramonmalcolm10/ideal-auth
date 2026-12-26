@@ -1,4 +1,11 @@
-import type { AnyUser, AuthInstance, AuthConfig, AuthFactoryOptions } from './types.js';
+import type {
+  AnyUser,
+  AuthInstance,
+  AuthConfig,
+  AuthFactoryOptions,
+  SessionStore,
+  StoredSession,
+} from './types.js';
 import { createAuthInstance } from './auth-instance.js';
 
 const SESSION_DEFAULTS = {
@@ -17,9 +24,13 @@ const SESSION_DEFAULTS = {
  * type SessionUser = { id: string; email: string; name: string };
  * createAuth<SessionUser>({ ... })
  */
-export function createAuth<TUser extends AnyUser>(
-  config: AuthConfig<TUser>,
-): (options?: AuthFactoryOptions) => AuthInstance<TUser> {
+export function createAuth<
+  TUser extends AnyUser,
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+>(
+  config: AuthConfig<TUser, TSession, TExtra>,
+): (options?: AuthFactoryOptions) => AuthInstance<TUser, TSession, TExtra> {
   // Structural validations — code-level config, always known at definition time
   if (config.resolveUser && config.sessionFields) {
     throw new Error('Provide either resolveUser or sessionFields, not both');
@@ -33,10 +44,24 @@ export function createAuth<TUser extends AnyUser>(
     throw new Error('sessionFields must contain at least one field besides id');
   }
 
+  // Widened: the types forbid this pairing, but plain JS callers can write it.
+  const sessionStore = config.sessionStore as SessionStore<TSession, TExtra> | undefined;
+  if (sessionStore) {
+    if (config.sessionFields) {
+      throw new Error('sessionStore requires resolveUser — it cannot be used with sessionFields');
+    }
+    const missing = (['create', 'find', 'update', 'delete'] as const).filter(
+      (name) => typeof sessionStore[name] !== 'function',
+    );
+    if (missing.length > 0) {
+      throw new Error(`sessionStore is missing: ${missing.join(', ')}`);
+    }
+  }
+
   const configAutoTouch = config.session?.autoTouch ?? false;
 
   return (options?: AuthFactoryOptions) =>
-    createAuthInstance<TUser>({
+    createAuthInstance<TUser, TSession, TExtra>({
       secret: config.secret,
       cookie: config.cookie,
       cookieName: config.session?.cookieName ?? SESSION_DEFAULTS.cookieName,
@@ -45,6 +70,7 @@ export function createAuth<TUser extends AnyUser>(
       cookieOptions: config.session?.cookie ?? {},
       autoTouch: options?.autoTouch ?? configAutoTouch,
       validateSession: config.validateSession,
+      sessionStore,
       resolveUser: config.resolveUser,
       sessionFields: config.sessionFields,
       hash: config.hash,

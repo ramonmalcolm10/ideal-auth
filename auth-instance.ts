@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   AnyUser,
   AttemptResult,
@@ -8,9 +9,11 @@ import type {
   LoginOptions,
   SessionInfo,
   SessionPayload,
+  SessionStore,
   SessionUser,
+  StoredSession,
 } from './types.js';
-import { seal, unseal } from './session/seal.js';
+import { seal, sealPointer, unseal, unsealPointer } from './session/seal.js';
 import { buildCookieOptions } from './session/cookie.js';
 
 const DEFAULT_CONFIRM_MAX_AGE_MS = 15 * 60 * 1000;
@@ -31,7 +34,16 @@ function getDummyHash(hash: HashInstance): Promise<string> {
   return p;
 }
 
-interface AuthInstanceDeps<TUser extends AnyUser> {
+/** The session as this module works with it. `sid` is set only with a sessionStore. */
+type ActiveSession = SessionPayload & { sid?: string };
+
+const toSeconds = (value: Date | string) => Math.floor(new Date(value).getTime() / 1000);
+
+interface AuthInstanceDeps<
+  TUser extends AnyUser,
+  TSession extends StoredSession,
+  TExtra,
+> {
   secret: string;
   cookie: CookieBridge;
   cookieName: string;
@@ -40,6 +52,7 @@ interface AuthInstanceDeps<TUser extends AnyUser> {
   cookieOptions: ConfigurableCookieOptions;
   autoTouch: boolean;
   validateSession?: (session: SessionInfo) => boolean | Promise<boolean>;
+  sessionStore?: SessionStore<TSession, TExtra>;
   resolveUser?: (id: string) => Promise<TUser | null | undefined>;
   sessionFields?: (keyof TUser & string)[];
   hash?: HashInstance;
@@ -51,10 +64,17 @@ interface AuthInstanceDeps<TUser extends AnyUser> {
   attemptUser?: (credentials: Record<string, any>) => Promise<TUser | null | undefined>;
 }
 
-export function createAuthInstance<TUser extends AnyUser>(
-  deps: AuthInstanceDeps<TUser>,
-): AuthInstance<TUser> {
-  let cachedPayload: SessionPayload | null | undefined;
+export function createAuthInstance<
+  TUser extends AnyUser,
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+>(
+  deps: AuthInstanceDeps<TUser, TSession, TExtra>,
+): AuthInstance<TUser, TSession, TExtra> {
+  const store = deps.sessionStore;
+  let cachedPayload: ActiveSession | null | undefined;
+  // The store's own row for session(). undefined = not loaded, or changed since.
+  let cachedRow: TSession | null | undefined;
   let cachedUser: SessionUser<TUser> | null | undefined;
 
   let didAutoTouch = false;
@@ -65,7 +85,51 @@ export function createAuthInstance<TUser extends AnyUser>(
     }
   }
 
-  async function readSession(): Promise<SessionPayload | null> {
+  /** Load the session a cookie points to. No row, or an expired one, means signed out. */
+  async function loadFromStore(
+    raw: string,
+    from: SessionStore<TSession, TExtra>,
+  ): Promise<ActiveSession | null> {
+    const pointer = await unsealPointer(raw, deps.secret);
+    if (!pointer) return null;
+
+    const row = (await from.find(pointer.sid)) ?? null;
+    if (!row) return null;
+
+    const exp = toSeconds(row.expiresAt);
+    // Written so that an invalid date (NaN) counts as expired.
+    if (!(exp > Date.now() / 1000)) return null;
+
+    cachedRow = row;
+    return {
+      sid: pointer.sid,
+      uid: String(row.userId),
+      iat: toSeconds(row.createdAt),
+      exp,
+      ttl: pointer.ttl,
+      ...(row.confirmedAt && { cat: toSeconds(row.confirmedAt) }),
+      ...(pointer.ses && { ses: pointer.ses }),
+    };
+  }
+
+  /** The session id in this browser's cookie, whether or not its row still exists. */
+  async function currentSessionId(): Promise<string | undefined> {
+    if (cachedPayload?.sid) return cachedPayload.sid;
+    const raw = await deps.cookie.get(deps.cookieName);
+    return raw ? (await unsealPointer(raw, deps.secret))?.sid : undefined;
+  }
+
+  function isPastHalfway(session: ActiveSession): boolean {
+    const now = Math.floor(Date.now() / 1000);
+    // With a store each renewal is a database write, so measure from the last
+    // renewal, not from login. Otherwise every request past the first halfway
+    // point would write.
+    return store
+      ? session.exp - now <= session.ttl / 2
+      : now - session.iat >= session.ttl / 2;
+  }
+
+  async function readSession(): Promise<ActiveSession | null> {
     // Fail closed on reads — no secret means no session, not an error
     if (!deps.secret || deps.secret.length < 32) {
       cachedPayload = null;
@@ -79,16 +143,20 @@ export function createAuthInstance<TUser extends AnyUser>(
       return null;
     }
 
-    cachedPayload = await unseal(raw, deps.secret);
+    // Cached only once fully checked: a parallel or later call on this instance
+    // must not see a session that validateSession hasn't approved.
+    const session: ActiveSession | null = store
+      ? await loadFromStore(raw, store)
+      : await unseal(raw, deps.secret);
 
     // Server-side revocation check — false means "treat as logged out".
     // Errors propagate: a failing lookup should surface, not silently
     // resolve to either logged-in or logged-out.
-    if (cachedPayload && deps.validateSession) {
+    if (session && deps.validateSession) {
       const valid = await deps.validateSession({
-        uid: cachedPayload.uid,
-        issuedAt: new Date(cachedPayload.iat * 1000),
-        expiresAt: new Date(cachedPayload.exp * 1000),
+        uid: session.uid,
+        issuedAt: new Date(session.iat * 1000),
+        expiresAt: new Date(session.exp * 1000),
       });
       if (!valid) {
         cachedPayload = null;
@@ -96,29 +164,53 @@ export function createAuthInstance<TUser extends AnyUser>(
       }
     }
 
+    cachedPayload = session;
+
     // Auto-touch: reseal past halfway when enabled
-    if (deps.autoTouch && cachedPayload && !didAutoTouch) {
-      const elapsed = Math.floor(Date.now() / 1000) - cachedPayload.iat;
-      if (elapsed >= cachedPayload.ttl / 2) {
-        await resealSession(cachedPayload);
-      }
+    if (deps.autoTouch && session && !didAutoTouch && isPastHalfway(session)) {
+      await resealSession(session);
     }
 
     return cachedPayload;
   }
 
-  async function resealSession(session: SessionPayload): Promise<void> {
+  async function resealSession(session: ActiveSession): Promise<void> {
     didAutoTouch = true;
     const now = Math.floor(Date.now() / 1000);
+    const exp = now + session.ttl;
+    if (store && session.sid) {
+      await store.update(session.sid, { expiresAt: new Date(exp * 1000) });
+      cachedRow = undefined;
+    }
     await writePayload({
       ...session, // keeps uid, iat (for passwordChangedAt checks), ttl, data, cat, ses
-      exp: now + session.ttl,
+      exp,
     });
   }
 
+  /** Record or clear the confirmation time, wherever the session lives. */
+  async function writeConfirmation(session: ActiveSession, at: Date | null): Promise<void> {
+    const { cat: _, ...rest } = session;
+    const next: ActiveSession = at ? { ...rest, cat: toSeconds(at) } : rest;
+    if (store && session.sid) {
+      await store.update(session.sid, { confirmedAt: at });
+      cachedRow = undefined;
+      cachedPayload = next; // nothing in the cookie changed
+      return;
+    }
+    await writePayload(next);
+  }
+
+  function sealCookie(payload: ActiveSession): Promise<string> {
+    const { sid, ...cookieSession } = payload;
+    return sid
+      ? sealPointer({ sid, exp: payload.exp, ttl: payload.ttl, ses: payload.ses }, deps.secret)
+      : seal(cookieSession, deps.secret);
+  }
+
   /** Seal and set an existing session's payload, keeping its cookie lifetime. */
-  async function writePayload(payload: SessionPayload): Promise<void> {
-    const sealed = await seal(payload, deps.secret);
+  async function writePayload(payload: ActiveSession): Promise<void> {
+    const sealed = await sealCookie(payload);
     // A browser-session cookie (remember: false) stays one: no maxAge.
     const maxAge = payload.ses
       ? undefined
@@ -129,6 +221,21 @@ export function createAuthInstance<TUser extends AnyUser>(
       buildCookieOptions(maxAge, deps.cookieOptions),
     );
     cachedPayload = payload;
+  }
+
+  async function clearCookie(): Promise<void> {
+    await deps.cookie.delete(deps.cookieName);
+    // Bridge delete(name) implementations typically clear with default
+    // path '/' and no domain — when a custom path/domain is configured,
+    // also overwrite with an expired empty cookie under those attributes
+    // so the real session cookie is actually removed.
+    if (deps.cookieOptions.path || deps.cookieOptions.domain) {
+      await deps.cookie.set(
+        deps.cookieName,
+        '',
+        buildCookieOptions(0, deps.cookieOptions),
+      );
+    }
   }
 
   function pickSessionData(user: TUser): Record<string, unknown> | undefined {
@@ -145,12 +252,16 @@ export function createAuthInstance<TUser extends AnyUser>(
 
   async function writeSession(
     user: TUser,
-    options?: LoginOptions,
+    options?: LoginOptions<TExtra>,
   ): Promise<void> {
     validateSecret();
+    if (options?.session !== undefined && !store) {
+      throw new Error('login({ session }) requires sessionStore');
+    }
     const maxAge = options?.remember ? deps.rememberMaxAge : deps.maxAge;
     const now = Math.floor(Date.now() / 1000);
-    const payload: SessionPayload = {
+    const payload: ActiveSession = {
+      ...(store && { sid: randomUUID() }),
       uid: String(user.id),
       iat: now,
       exp: now + maxAge,
@@ -159,7 +270,23 @@ export function createAuthInstance<TUser extends AnyUser>(
       ...(options?.remember === false && { ses: true as const }),
     };
 
-    const sealed = await seal(payload, deps.secret);
+    if (store && payload.sid) {
+      const previousId = await currentSessionId();
+      await store.create(
+        {
+          id: payload.sid,
+          userId: payload.uid,
+          createdAt: new Date(payload.iat * 1000),
+          expiresAt: new Date(payload.exp * 1000),
+        },
+        options?.session,
+      );
+      // This browser's old session is being replaced, so don't leave it usable.
+      if (previousId) await store.delete(previousId);
+      cachedRow = undefined;
+    }
+
+    const sealed = await sealCookie(payload);
     const opts = options?.remember === false
       ? buildCookieOptions(undefined, deps.cookieOptions)
       : buildCookieOptions(maxAge, deps.cookieOptions);
@@ -192,7 +319,7 @@ export function createAuthInstance<TUser extends AnyUser>(
    */
   async function runAttempt(
     credentials: Record<string, any>,
-    options?: LoginOptions,
+    options?: LoginOptions<TExtra>,
   ): Promise<AttemptResult> {
     // Escape hatch: attemptUser handles everything
     if (deps.attemptUser) {
@@ -235,11 +362,11 @@ export function createAuthInstance<TUser extends AnyUser>(
   }
 
   return {
-    async login(user: TUser, options?: LoginOptions): Promise<void> {
+    async login(user: TUser, options?: LoginOptions<TExtra>): Promise<void> {
       await writeSession(user, options);
     },
 
-    async loginById(id: string, options?: LoginOptions): Promise<void> {
+    async loginById(id: string, options?: LoginOptions<TExtra>): Promise<void> {
       if (!deps.resolveUser) {
         throw new Error('loginById requires resolveUser — use login(user) instead when using sessionFields');
       }
@@ -248,7 +375,7 @@ export function createAuthInstance<TUser extends AnyUser>(
       await writeSession(user, options);
     },
 
-    async attempt(credentials: Record<string, any>, options?: LoginOptions): Promise<boolean> {
+    async attempt(credentials: Record<string, any>, options?: LoginOptions<TExtra>): Promise<boolean> {
       // Stays a boolean forever. Widening this return type would turn every
       // `if (!await attempt())` in every downstream app into a permanently
       // false branch — an object is always truthy — and log everyone in
@@ -258,26 +385,23 @@ export function createAuthInstance<TUser extends AnyUser>(
 
     async attemptWithReason(
       credentials: Record<string, any>,
-      options?: LoginOptions,
+      options?: LoginOptions<TExtra>,
     ): Promise<AttemptResult> {
       return runAttempt(credentials, options);
     },
 
     async logout(): Promise<void> {
-      await deps.cookie.delete(deps.cookieName);
-      // Bridge delete(name) implementations typically clear with default
-      // path '/' and no domain — when a custom path/domain is configured,
-      // also overwrite with an expired empty cookie under those attributes
-      // so the real session cookie is actually removed.
-      if (deps.cookieOptions.path || deps.cookieOptions.domain) {
-        await deps.cookie.set(
-          deps.cookieName,
-          '',
-          buildCookieOptions(0, deps.cookieOptions),
-        );
+      try {
+        const sid = store && (await currentSessionId());
+        if (store && sid) await store.delete(sid);
+      } finally {
+        // Even if the store fails, this browser is signed out. The error still
+        // reaches the caller, since the row may have survived.
+        await clearCookie();
+        cachedPayload = null;
+        cachedUser = null;
+        cachedRow = null;
       }
-      cachedPayload = null;
-      cachedUser = null;
     },
 
     async check(): Promise<boolean> {
@@ -322,10 +446,25 @@ export function createAuthInstance<TUser extends AnyUser>(
       return session?.uid ?? null;
     },
 
+    async session(): Promise<TSession | null> {
+      if (!store) throw new Error('session() requires sessionStore');
+      const session = await readSession();
+      if (!session?.sid) return null;
+      cachedRow ??= (await store.find(session.sid)) ?? null;
+      return cachedRow;
+    },
+
+    async hasSessionCookie(): Promise<boolean> {
+      if (!deps.secret || deps.secret.length < 32) return false;
+      const raw = await deps.cookie.get(deps.cookieName);
+      if (!raw) return false;
+      return (await (store ? unsealPointer : unseal)(raw, deps.secret)) !== null;
+    },
+
     async confirm(): Promise<void> {
       const session = await readSession();
       if (!session) throw new Error('confirm() requires a signed-in session');
-      await writePayload({ ...session, cat: Math.floor(Date.now() / 1000) });
+      await writeConfirmation(session, new Date());
     },
 
     async isConfirmed(maxAgeMs: number = DEFAULT_CONFIRM_MAX_AGE_MS): Promise<boolean> {
@@ -338,8 +477,7 @@ export function createAuthInstance<TUser extends AnyUser>(
     async clearConfirmation(): Promise<void> {
       const session = await readSession();
       if (!session?.cat) return;
-      const { cat: _, ...rest } = session;
-      await writePayload(rest);
+      await writeConfirmation(session, null);
     },
 
     async touch(): Promise<void> {
@@ -349,10 +487,7 @@ export function createAuthInstance<TUser extends AnyUser>(
 
       // autoTouch enabled: reseal immediately (user opted in to cookie writes)
       // autoTouch disabled: only reseal past halfway (conservative)
-      if (!deps.autoTouch) {
-        const elapsed = Math.floor(Date.now() / 1000) - session.iat;
-        if (elapsed < session.ttl / 2) return;
-      }
+      if (!deps.autoTouch && !isPastHalfway(session)) return;
 
       await resealSession(session);
     },

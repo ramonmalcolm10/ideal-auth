@@ -306,14 +306,11 @@ ideal-auth uses stateless encrypted cookies. This means:
 - **Each domain must clear its own cookie.** The redirect chain ensures every domain is visited.
 - **Orphaned sessions.** If a tenant domain is skipped in the logout chain (e.g., the user closes the browser mid-redirect), that session remains valid until it expires.
 
-If you need **instant, guaranteed revocation** across all domains, add a server-side session store:
+If you need **instant, guaranteed revocation** across all domains, use [database sessions](/guides/database-sessions/):
 
-1. Add a `sessions` table with `session_id` and `revoked_at` columns
-2. Store a `session_id` in the cookie (via `sessionFields`)
-3. On every request, check if the session has been revoked
-4. On logout, mark the session as revoked in the database
-
-See the [Session Invalidation](/ideal-auth/security/session-invalidation/) guide for details.
+1. Configure `sessionStore`, with a custom column for the provider's session id (`sid` in the ID token)
+2. Pass it at login: `auth().login(user, { session: { providerSid } })`
+3. When the provider reports a logout, verify its logout token and delete the rows with that `providerSid`
 
 ---
 

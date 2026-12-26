@@ -1,0 +1,267 @@
+---
+title: Database Sessions
+description: Keep sessions in your own table with sessionStore. Add custom columns, list a user's devices, sign out one or all of them, and limit concurrent logins.
+---
+
+By default the encrypted cookie *is* the session, and nothing is stored on the server. That's fast, but you can't list a user's devices or sign one of them out.
+
+With `sessionStore`, sessions live in your database instead. You provide four functions and ideal-auth calls them at the right time, the same way it calls `resolveUser`. You don't write anything extra after `login()` or `logout()`.
+
+| | Cookie sessions (default) | `sessionStore` |
+|---|---|---|
+| Session is stored in | The encrypted cookie | Your database |
+| Cookie holds | User id, times, any `sessionFields` | The session id and the cookie's lifetime, encrypted |
+| Lookup per request | None for the session | One, shared by every call in the request |
+| List devices, sign one out | No | Yes |
+| Limit concurrent logins | No | Yes |
+
+## Create the table
+
+```sql
+CREATE TABLE sessions (
+  -- What ideal-auth needs, under any names you like
+  id            UUID PRIMARY KEY,
+  user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at    TIMESTAMP WITH TIME ZONE NOT NULL,
+  expires_at    TIMESTAMP WITH TIME ZONE NOT NULL,
+  confirmed_at  TIMESTAMP WITH TIME ZONE,   -- only if you use confirm()
+
+  -- Your own columns
+  user_agent    TEXT,
+  ip            TEXT,
+  login_method  TEXT
+);
+
+CREATE INDEX idx_sessions_user_id ON sessions (user_id);
+CREATE INDEX idx_sessions_expires_at ON sessions (expires_at);
+```
+
+## Configure the store
+
+The examples use Next.js and Prisma. Any framework and database work the same way.
+
+```ts title="lib/auth.ts"
+import { headers } from 'next/headers';
+import { createAuth } from 'ideal-auth';
+import { createCookieBridge } from './cookies';
+import { db } from './db';
+
+export const auth = createAuth({
+  secret: process.env.IDEAL_AUTH_SECRET!,
+  cookie: createCookieBridge(),
+  resolveUser: (id: string) => db.user.findUnique({
+    where: { id },
+    select: { id: true, email: true, name: true },
+  }),
+
+  sessionStore: {
+    async create(session, extra?: { loginMethod?: string }) {
+      const h = await headers();
+      await db.session.create({
+        data: {
+          ...session, // id, userId, createdAt, expiresAt
+          userAgent: h.get('user-agent'),
+          ...extra,
+        },
+      });
+    },
+    find: (id: string) => db.session.findUnique({ where: { id } }),
+    update: (id, changes) => db.session.updateMany({ where: { id }, data: changes }),
+    delete: (id) => db.session.deleteMany({ where: { id } }),
+  },
+});
+```
+
+All four functions are required. `createAuth` throws at startup if one is missing.
+
+| Function | Called by | Rules |
+|---|---|---|
+| `create(session, extra)` | `login`, `loginById`, `attempt` | Save `id`, `userId`, `createdAt` and `expiresAt`. If it throws, the login fails and no cookie is set. |
+| `find(id)` | The first session read in a request | Return `userId`, `createdAt`, `expiresAt`, `confirmedAt` and your own columns, or `null`. No row means signed out. |
+| `update(id, changes)` | `touch` / `autoTouch`, `confirm`, `clearConfirmation` | Save only the fields in `changes`. Don't create a missing row, or a revoked session could come back. |
+| `delete(id)` | `logout`, and `login` when it replaces this browser's session | Don't throw if the row is already gone. |
+
+With Prisma, use `updateMany` and `deleteMany`: `update` and `delete` throw when the row is missing.
+
+If your columns have other names, rename them in `create`, `find` and `update`.
+
+`sessionStore` needs `resolveUser`. It can't be combined with `sessionFields`, which keeps user data in the cookie.
+
+## Add your own columns
+
+There are two ways to fill them:
+
+- **From the request**, such as the browser or IP address: read them inside `create`.
+- **Known only at login**, such as the login method: pass them to the login call. They arrive as `extra`, and TypeScript only accepts the fields you declared.
+
+```ts
+await auth().login(user, { session: { loginMethod: 'google' } });
+await auth().attempt({ email, password }, { session: { loginMethod: 'password' } });
+```
+
+Never pass request input straight into `session`. Pick the fields yourself.
+
+Read the current row, custom columns included, with `session()`:
+
+```ts
+const session = await auth().session();
+session?.loginMethod;
+```
+
+<Aside type="note">
+TypeScript works out your columns from `find` and `create`. If you set the user type yourself, set all three: `createAuth<User, SessionRow, LoginExtra>({ ... })`.
+</Aside>
+
+## Check the cookie without a database lookup
+
+`check()`, `user()`, `id()` and `session()` all use the database. For a cheap first pass in middleware, use `hasSessionCookie()`. It checks that the cookie is genuine and hasn't expired, and never calls your store:
+
+```ts title="proxy.ts"
+import { NextResponse, type NextRequest } from 'next/server';
+import { auth } from '@/lib/auth';
+
+export async function proxy(request: NextRequest) {
+  if (!(await auth().hasSessionCookie())) {
+    return NextResponse.redirect(new URL('/login', request.url));
+  }
+  return NextResponse.next();
+}
+
+export const config = { matcher: ['/dashboard/:path*'] };
+```
+
+This needs the Node.js runtime, because ideal-auth uses Node's crypto. On the Edge runtime you can only check that a cookie with that name exists.
+
+<Aside type="caution">
+`hasSessionCookie()` stays true after a session is revoked. Use it only to redirect early, and call `check()` or `user()` before returning data. Don't use it to send visitors away from `/login` either: someone with a revoked session would bounce between `/login` and `/dashboard` forever. Use `check()` there.
+</Aside>
+
+## Show a user's devices
+
+```ts
+const current = await auth().session();
+if (!current) redirect('/login');
+
+const devices = await db.session.findMany({
+  where: { userId: current.userId, expiresAt: { gt: new Date() } },
+  orderBy: { createdAt: 'desc' },
+});
+// Mark devices.find((d) => d.id === current.id) as "This device"
+```
+
+## Sign out devices
+
+Deleting a row signs that device out on its next request.
+
+**One device.** Always include the user id, so nobody can sign out someone else by guessing an id:
+
+```ts
+const userId = await auth().id();
+if (!userId) throw new Error('Not signed in');
+
+await db.session.deleteMany({ where: { id: deviceId, userId } });
+```
+
+**Every other device:**
+
+```ts
+const current = await auth().session();
+if (!current) throw new Error('Not signed in');
+
+await db.session.deleteMany({
+  where: { userId: current.userId, id: { not: current.id } },
+});
+```
+
+**Every device, including this one:**
+
+```ts
+const userId = await auth().id();
+if (!userId) throw new Error('Not signed in');
+
+await db.session.deleteMany({ where: { userId } });
+await auth().logout(); // clears this browser's cookie
+```
+
+Sign out every other device when the user changes their password, and every device after a password reset. Consider [asking them to confirm it's them](/guides/confirm-sensitive-actions/) before they manage devices.
+
+## Limit concurrent logins
+
+`create` runs on every login, so the limit goes there.
+
+### One session per user
+
+Make `user_id` unique and replace the row. The newest login wins and the older device is signed out:
+
+```sql
+CREATE UNIQUE INDEX one_session_per_user ON sessions (user_id);
+```
+
+```ts
+async create(session) {
+  await db.session.upsert({
+    where: { userId: session.userId },
+    create: session,
+    update: { ...session, confirmedAt: null },
+  });
+},
+```
+
+The unique index matters. If you delete old rows and then insert, two logins at the same moment can both succeed. Reset `confirmedAt` and any custom columns too, or the new session inherits them from the old one.
+
+### Up to N sessions
+
+Lock the user's row so that simultaneous logins take turns, then remove the oldest:
+
+```ts
+const MAX_SESSIONS = 3;
+
+async create(session) {
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM users WHERE id = ${session.userId} FOR UPDATE`;
+
+    const keep = await tx.session.findMany({
+      where: { userId: session.userId, expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: 'desc' },
+      take: MAX_SESSIONS - 1,
+      select: { id: true },
+    });
+    await tx.session.deleteMany({
+      where: { userId: session.userId, id: { notIn: keep.map((s) => s.id) } },
+    });
+    await tx.session.create({ data: session });
+  });
+},
+```
+
+### Refusing the new login instead
+
+You can throw from `create` when the user is at the limit. The login then fails and no cookie is set. Prefer signing out the oldest device: with refusal, someone who loses their phone or clears their cookies can't get back in until the old session expires.
+
+## Clean up expired rows
+
+ideal-auth ignores expired sessions but doesn't delete them. Run this daily:
+
+```sql
+DELETE FROM sessions WHERE expires_at < NOW();
+```
+
+## Turning it on in an existing app
+
+Existing cookies have no session id, so everyone has to sign in again once. Turning it off has the same effect.
+
+## Good to know
+
+- **Is the session id a secret?** No. The cookie holds it encrypted with `IDEAL_AUTH_SECRET`, so someone who reads your `sessions` table can't sign in with an id. That's why one id is enough, with no separate cookie token to hash.
+- **What if the database is down?** The error reaches your code. Nobody is treated as signed in or out by mistake. If `delete` fails during `logout()`, the cookie is still cleared and the error is thrown, because the row may still exist.
+- **When does `touch()` write?** Once per half of the session's lifetime, not on every request. With `autoTouch` off, a call before the halfway point does nothing.
+- **Does `validateSession` still run?** Yes, after `find`. You rarely need it here, since deleting the rows does the same job.
+
+## Checklist
+
+- [ ] `update` and `delete` don't throw, and don't create anything, when the row is missing
+- [ ] Device sign-out queries include the user id
+- [ ] A password change signs out other devices, and a reset signs out all of them
+- [ ] A session limit is enforced with a unique index or a lock
+- [ ] `hasSessionCookie()` is used only for early redirects
+- [ ] Expired rows are deleted on a schedule

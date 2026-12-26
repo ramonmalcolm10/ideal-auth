@@ -89,6 +89,10 @@ resolveUser: async (id) => {
 }
 ```
 
+### sessionStore
+
+Keeps sessions in your database instead of the cookie. Provide all four functions: `create`, `find`, `update` and `delete`. Requires `resolveUser`. Since 2.3.0. See [Database sessions](/guides/database-sessions/).
+
 ### resolveUserByCredentials
 
 Used by `attempt()` in [automatic mode](#automatic-mode) to look up a user by the non-password fields of the credentials object. The `credentialKey` field (default `'password'`) is stripped before the object is passed to this function.
@@ -284,6 +288,22 @@ const session = auth();
 const userId = await session.id();
 ```
 
+### session
+
+```ts
+auth().session(): Promise<TSession | null>
+```
+
+Returns the current row from `sessionStore.find`, including your own columns, or `null` when signed out. Throws if no `sessionStore` is configured. Since 2.3.0.
+
+### hasSessionCookie
+
+```ts
+auth().hasSessionCookie(): Promise<boolean>
+```
+
+Returns `true` if the browser sent a genuine, unexpired session cookie. It never queries a database or calls `validateSession`, so it stays `true` for a revoked session. Use it for early redirects in middleware, and `check()` or `user()` to protect data. Since 2.3.0.
+
 ### confirm
 
 ```typescript
@@ -336,10 +356,13 @@ Re-seals the session cookie with a fresh expiry. See [Session extension](/config
 ```typescript
 interface LoginOptions {
   remember?: boolean;
+  session?: TExtra;
 }
 ```
 
-Controls the lifetime of the session cookie set during login.
+`session` passes your own columns to [`sessionStore.create`](/guides/database-sessions/#add-your-own-columns), and throws if there is no `sessionStore`.
+
+`remember` controls the lifetime of the session cookie set during login.
 
 | Value | Behavior | Cookie maxAge |
 |---|---|---|
