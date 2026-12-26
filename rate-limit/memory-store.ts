@@ -7,6 +7,7 @@ interface Entry {
 
 const CLEANUP_INTERVAL_MS = 60_000; // 1 minute
 const MAX_ENTRIES = 10_000;
+const EVICT_BATCH = 1_000; // evict in batches so a full store isn't sorted on every new key
 
 export class MemoryRateLimitStore implements RateLimitStore {
   private store = new Map<string, Entry>();
@@ -30,7 +31,7 @@ export class MemoryRateLimitStore implements RateLimitStore {
       this.evictExpired(now);
     }
     if (this.store.size >= MAX_ENTRIES) {
-      return { count: MAX_ENTRIES, resetAt: new Date(now + windowMs) };
+      this.evictLowestCounts();
     }
 
     const entry: Entry = { count: 1, resetAt: now + windowMs };
@@ -52,5 +53,16 @@ export class MemoryRateLimitStore implements RateLimitStore {
     for (const [key, entry] of this.store) {
       if (entry.resetAt <= now) this.store.delete(key);
     }
+  }
+
+  // Refusing new keys would let anyone lock out every new user by filling the
+  // store. Evicting the oldest would let them flush the counter they're being
+  // limited by. Dropping the lowest counts first does neither: a flood of
+  // one-off keys mostly evicts itself, and keys near or over their limit stay.
+  private evictLowestCounts(): void {
+    const entries = [...this.store].sort(
+      ([, a], [, b]) => a.count - b.count || a.resetAt - b.resetAt,
+    );
+    for (const [key] of entries.slice(0, EVICT_BATCH)) this.store.delete(key);
   }
 }
