@@ -162,6 +162,8 @@ Key rules:
 | `touch()` | `Promise<void>` | Re-seal the session cookie with a fresh expiry. No database call needed. |
 | `confirm()` | `Promise<void>` | Record a step-up confirmation (password, passkey, 2FA, email code) in the session. Ends with the session. Throws if signed out. |
 | `isConfirmed(maxAgeMs?)` | `Promise<boolean>` | Confirmed within `maxAgeMs` (default 15 min)? Guard sensitive actions with it. |
+| `session()` | `Promise<TSession \| null>` | The current `session.store` row, with your own columns. Throws without a `session.store`. |
+| `hasSessionCookie()` | `Promise<boolean>` | Is there a genuine, unexpired cookie? No database lookup, and doesn't see revocation. For early redirects in middleware only. |
 | `clearConfirmation()` | `Promise<void>` | Forget the confirmation, keep the session (e.g. after a payout) |
 
 #### LoginOptions
@@ -384,7 +386,7 @@ const { valid, remaining } = await verifyRecoveryCode(code, storedHashes, hash);
 type RateLimiterConfig = {
   maxAttempts: number;       // required
   windowMs: number;          // required
-  store?: RateLimitStore;    // default: MemoryRateLimitStore
+  store?: RateLimitStore;    // always pass one: required in v3. Memory: new MemoryRateLimitStore()
 };
 
 type RateLimitResult = {
@@ -396,7 +398,7 @@ type RateLimitResult = {
 // Methods: attempt(key): Promise<RateLimitResult>, reset(key): Promise<void>
 ```
 
-**MemoryRateLimitStore** characteristics: max 10,000 entries (when full, evicts the fewest-attempt keys; before 2.2.2 it refused new keys), 1-minute cleanup interval, resets on process restart, single-process only. **Use a persistent store (Redis/DB) in production.**
+**MemoryRateLimitStore** characteristics: max 10,000 entries (when full, evicts the fewest-attempt keys; before 2.3.0 it refused new keys), 1-minute cleanup interval, resets on process restart, single-process only. **Use a persistent store (Redis/DB) in production.**
 
 Custom store interface:
 
@@ -1745,6 +1747,33 @@ For irreversible or high-value actions (deleting a production database, full-acc
 - `POST /api/approvals/:id/approve`: owner + not used + not expired; passkey belongs to `auth().id()`; `verifyAuthenticationResponse` with `expectedChallenge` rebuilt from the stored row (never from the request) and `requireUserVerification: true`; mark used with one conditional update (`approvedAt IS NULL AND expiresAt > now`); store authenticatorData/clientDataJSON/signature for later re-verification; update counter; then `perform` (re-checks permission).
 - Canonical JSON = sorted keys; no floats (amounts as strings or minor units).
 - Limitation: the passkey prompt shows only the site, not the action, so XSS could swap what's displayed. Keep a strict CSP.
+
+### Database Sessions (`session.store`, 2.3+)
+
+Use when the app needs a device list, per-device sign-out, concurrent login limits, or custom session columns. Otherwise keep the default cookie sessions. Guide: /guides/database-sessions/
+
+```ts
+createAuth({
+  secret, cookie, resolveUser, // resolveUser required; not compatible with sessionFields
+  session: {
+    store: {              // all four required
+      // session = { id, userId, createdAt, expiresAt }; extra = login(user, { session: extra })
+      create: (session, extra?: { loginMethod?: string }) => db.session.create({ data: { ...session, ...extra } }),
+      find: (id: string) => db.session.findUnique({ where: { id } }), // null = signed out
+      update: (id, changes) => db.session.updateMany({ where: { id }, data: changes }), // { expiresAt?, confirmedAt? }
+      delete: (id) => db.session.deleteMany({ where: { id } }),
+    },
+  },
+});
+```
+
+- ideal-auth calls these on login, logout, reads, `touch()` and `confirm()`. Don't call them yourself after `login()`/`logout()`.
+- The cookie holds only the encrypted session id and cookie lifetime. Row: `userId`, `createdAt`, `expiresAt`, nullable `confirmedAt` (needed for `confirm()`), plus any custom columns. Read it with `auth().session()`.
+- `update`/`delete` must tolerate a missing row and never create one (Prisma: `updateMany`/`deleteMany`).
+- Sign out a device: `deleteMany({ where: { id, userId } })`, always with the user id. All others: `id: { not: current.id }`. Everywhere: delete all, then `auth().logout()`.
+- One session per user: unique index on `userId` + upsert in `create`, resetting `confirmedAt` and custom columns. N sessions: lock the user row in a transaction, then delete the oldest. Delete-then-insert alone is a race.
+- `hasSessionCookie()` does no lookup and doesn't see revocation: early redirects only. Don't use it to redirect away from `/login` (redirect loop for revoked sessions).
+- Turning it on signs everyone out once. Delete expired rows on a schedule.
 
 ## Social Login (OAuth) & Account Linking
 

@@ -47,8 +47,58 @@ export interface SessionPayload {
   ses?: true;
 }
 
-export interface LoginOptions {
+export interface LoginOptions<TExtra = Record<string, unknown>> {
   remember?: boolean;
+  /**
+   * Extra columns for this session, passed as the second argument to
+   * `session.store.create`. Requires a `session.store`.
+   */
+  session?: TExtra;
+}
+
+/** What ideal-auth gives `session.store.create`. Save all of it, under any column names. */
+export interface NewSession {
+  /** Random UUID. Not a secret: the cookie holds it encrypted, so knowing it isn't enough to sign in. */
+  id: string;
+  userId: string;
+  createdAt: Date;
+  expiresAt: Date;
+}
+
+/**
+ * What `session.store.find` must return, plus any columns of your own.
+ * ISO strings are accepted for stores that serialize dates, such as Redis.
+ */
+export interface StoredSession {
+  userId: string | number;
+  createdAt: Date | string;
+  expiresAt: Date | string;
+  /** Needed only if you use `confirm()`. Without it, `isConfirmed()` is always false on later requests. */
+  confirmedAt?: Date | string | null;
+}
+
+/** Only the fields being changed are present. */
+export interface SessionChanges {
+  expiresAt?: Date;
+  confirmedAt?: Date | null;
+}
+
+/**
+ * Keeps sessions in your database. You provide the queries; ideal-auth calls
+ * them on login, logout, reads, `touch()` and `confirm()`. All four are required.
+ */
+export interface SessionStore<
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+> {
+  /** Insert the session. `extra` is what the caller passed as `login(user, { session })`. Throwing fails the login. */
+  create(session: NewSession, extra?: TExtra): unknown;
+  /** Return the session, or null if it doesn't exist. No row means signed out. */
+  find(id: string): Promise<TSession | null | undefined> | TSession | null | undefined;
+  /** Update an existing session. Must not create one: it may have been revoked meanwhile. */
+  update(id: string, changes: SessionChanges): unknown;
+  /** Delete the session. Must not throw if it's already gone. */
+  delete(id: string): unknown;
 }
 
 /**
@@ -93,6 +143,16 @@ export interface SessionInfo {
   expiresAt: Date;
 }
 
+/** Session lifetime and cookie settings. */
+export interface SessionConfig {
+  cookieName?: string;
+  maxAge?: number;
+  rememberMaxAge?: number;
+  cookie?: Partial<ConfigurableCookieOptions>;
+  /** Automatically extend session on read when past the halfway point. Default: false. */
+  autoTouch?: boolean;
+}
+
 interface AuthConfigBase<TUser extends AnyUser> {
   secret: string;
   cookie: CookieBridge;
@@ -114,14 +174,6 @@ interface AuthConfigBase<TUser extends AnyUser> {
    * benefit of `sessionFields` mode — use a fast store (memory/Redis) there.
    */
   validateSession?: (session: SessionInfo) => boolean | Promise<boolean>;
-  session?: {
-    cookieName?: string;
-    maxAge?: number;
-    rememberMaxAge?: number;
-    cookie?: Partial<ConfigurableCookieOptions>;
-    /** Automatically extend session on read when past the halfway point. Default: false. */
-    autoTouch?: boolean;
-  };
 
   // Laravel-style: provide hash + resolveUserByCredentials and attempt()
   // automatically strips "password", looks up the user, and verifies the hash.
@@ -146,8 +198,19 @@ interface AuthConfigBase<TUser extends AnyUser> {
  * It should NOT include sensitive fields like password.
  * `resolveUserByCredentials` can return any shape (it only needs id + password field for verification).
  */
-export interface AuthConfigWithResolveUser<TUser extends AnyUser> extends AuthConfigBase<TUser> {
+export interface AuthConfigWithResolveUser<
+  TUser extends AnyUser,
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+> extends AuthConfigBase<TUser> {
   resolveUser: (id: string) => Promise<TUser | null | undefined>;
+  session?: SessionConfig & {
+    /**
+     * Keep sessions in your database instead of the cookie. The cookie then
+     * identifies the session and every session read calls `find`.
+     */
+    store?: SessionStore<TSession, TExtra>;
+  };
   /** Cannot use `sessionFields` together with `resolveUser`. */
   sessionFields?: never;
 }
@@ -173,10 +236,18 @@ export interface AuthConfigWithSessionFields<
   /** Cannot use `resolveUser` together with `sessionFields`. */
   resolveUser?: never;
   sessionFields: K[];
+  session?: SessionConfig & {
+    /** Needs `resolveUser`: with a store, the cookie no longer carries user fields. */
+    store?: never;
+  };
 }
 
-export type AuthConfig<TUser extends AnyUser = AnyUser> =
-  | AuthConfigWithResolveUser<TUser>
+export type AuthConfig<
+  TUser extends AnyUser = AnyUser,
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+> =
+  | AuthConfigWithResolveUser<TUser, TSession, TExtra>
   | AuthConfigWithSessionFields<TUser>;
 
 export interface AuthFactoryOptions {
@@ -188,10 +259,14 @@ export interface HashConfig {
   rounds?: number;
 }
 
-export interface AuthInstance<TUser extends AnyUser = AnyUser> {
-  login(user: TUser, options?: LoginOptions): Promise<void>;
-  loginById(id: string, options?: LoginOptions): Promise<void>;
-  attempt(credentials: Record<string, any>, options?: LoginOptions): Promise<boolean>;
+export interface AuthInstance<
+  TUser extends AnyUser = AnyUser,
+  TSession extends StoredSession = StoredSession,
+  TExtra = Record<string, unknown>,
+> {
+  login(user: TUser, options?: LoginOptions<TExtra>): Promise<void>;
+  loginById(id: string, options?: LoginOptions<TExtra>): Promise<void>;
+  attempt(credentials: Record<string, any>, options?: LoginOptions<TExtra>): Promise<boolean>;
   /**
    * Same work as `attempt()`, but returns why it failed instead of discarding
    * it — no second lookup, because the resolve already happened.
@@ -201,18 +276,28 @@ export interface AuthInstance<TUser extends AnyUser = AnyUser> {
    */
   attemptWithReason(
     credentials: Record<string, any>,
-    options?: LoginOptions,
+    options?: LoginOptions<TExtra>,
   ): Promise<AttemptResult>;
   logout(): Promise<void>;
   check(): Promise<boolean>;
   user(): Promise<SessionUser<TUser> | null>;
   id(): Promise<string | null>;
+  /** The current row from `session.store.find`, with your own columns. Throws without a `session.store`. */
+  session(): Promise<TSession | null>;
+  /**
+   * True if the browser sent a genuine, unexpired session cookie. Never
+   * queries a database or calls `validateSession`, so it stays true for a
+   * session that was revoked. Use it for cheap redirects in middleware; use
+   * `check()` or `user()` to protect data.
+   */
+  hasSessionCookie(): Promise<boolean>;
   /**
    * Record that the signed-in user just proved it's them: with a password,
    * passkey, 2FA code or email code. Use before sensitive actions such as
    * changing the email, disabling 2FA or a payout.
    *
-   * The time is stored inside the sealed session cookie, so it ends with the
+   * The time is stored with the session (in the sealed cookie, or through
+   * `session.store.update`), so it ends with the
    * session: logout clears it, and a new `login()` starts without it. Doesn't
    * extend the session. Throws if there is no valid session.
    */
@@ -224,7 +309,7 @@ export interface AuthInstance<TUser extends AnyUser = AnyUser> {
   isConfirmed(maxAgeMs?: number): Promise<boolean>;
   /** Forget the confirmation, so the next sensitive action asks again. Keeps the session. */
   clearConfirmation(): Promise<void>;
-  /** Re-seal the session cookie with a fresh expiry. When autoTouch is disabled (default), only reseals past the halfway point. No database call needed. Does nothing if no valid session exists or if already resealed on this request. */
+  /** Renew the session's expiry. With a `session.store`, also calls `update`. When autoTouch is disabled (default), only reseals past the halfway point. Does nothing if no valid session exists or if already resealed on this request. */
   touch(): Promise<void>;
 }
 
@@ -262,6 +347,10 @@ export interface RateLimitStore {
 export interface RateLimiterConfig {
   maxAttempts: number;
   windowMs: number;
+  /**
+   * Where attempts are counted. Defaults to memory, which is per process.
+   * Required in v3: pass `new MemoryRateLimitStore()` to keep using memory.
+   */
   store?: RateLimitStore;
 }
 

@@ -152,7 +152,7 @@ While ideal-auth prevents XSS from stealing session cookies (via `httpOnly`), XS
 
 ### Session invalidation / logout everywhere
 
-ideal-auth uses stateless encrypted cookies. There is no server-side session store, which means there is no session ID to revoke. Logging out on one device does not affect sessions on other devices.
+By default, ideal-auth uses stateless encrypted cookies. There is no session ID to revoke, and logging out on one device does not affect sessions on other devices. To sign out individual devices, use [database sessions](/guides/database-sessions/).
 
 See the [Session Invalidation](/ideal-auth/security/session-invalidation/) guide for patterns to implement "logout everywhere."
 

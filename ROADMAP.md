@@ -12,7 +12,13 @@
 - Build step (tsc → dist, npm publish workflow)
 - Two-Factor Authentication — TOTP (RFC 6238) with `createTOTP()`, recovery codes with hashed storage
 
+- Session confirmation for sensitive actions (`confirm`, `isConfirmed`)
+- Database sessions (`session.store`)
+
 ## Planned
+
+### v3 (breaking)
+- **Make `store` required in `createRateLimiter`.** Today it silently falls back to memory, which counts per process, so limits are looser than they look on serverless or several servers. Using memory becomes a deliberate choice: `store: new MemoryRateLimitStore()`. The class stays; only the default goes.
 
 ## Recommended Third-Party
 
