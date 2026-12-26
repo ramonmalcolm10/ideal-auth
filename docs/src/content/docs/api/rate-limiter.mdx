@@ -47,6 +47,10 @@ interface RateLimiterConfig {
 - **`windowMs`** — Duration of the sliding window in milliseconds. The attempt count resets after this period.
 - **`store`** — A backing store for tracking attempt counts. Defaults to an in-memory store. Provide a custom implementation for multi-process or distributed deployments.
 
+<Aside type="caution">
+  `store` will be required in v3. If you use the in-memory store on purpose, pass it now and upgrading won't affect you: `store: new MemoryRateLimitStore()`.
+</Aside>
+
 ---
 
 ### attempt

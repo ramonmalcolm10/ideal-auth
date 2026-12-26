@@ -347,6 +347,8 @@ The built-in `MemoryRateLimitStore` has several limitations to be aware of:
 
 The memory store runs automatic cleanup every 60 seconds, evicting expired entries.
 
+In v3 it will no longer be the default. To keep using it, pass it yourself: `store: new MemoryRateLimitStore()`. This already works today.
+
 ### When the memory store is acceptable
 
 - Development and testing

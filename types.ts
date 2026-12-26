@@ -347,6 +347,10 @@ export interface RateLimitStore {
 export interface RateLimiterConfig {
   maxAttempts: number;
   windowMs: number;
+  /**
+   * Where attempts are counted. Defaults to memory, which is per process.
+   * Required in v3: pass `new MemoryRateLimitStore()` to keep using memory.
+   */
   store?: RateLimitStore;
 }
 

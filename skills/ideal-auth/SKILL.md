@@ -386,7 +386,7 @@ const { valid, remaining } = await verifyRecoveryCode(code, storedHashes, hash);
 type RateLimiterConfig = {
   maxAttempts: number;       // required
   windowMs: number;          // required
-  store?: RateLimitStore;    // default: MemoryRateLimitStore
+  store?: RateLimitStore;    // always pass one: required in v3. Memory: new MemoryRateLimitStore()
 };
 
 type RateLimitResult = {
