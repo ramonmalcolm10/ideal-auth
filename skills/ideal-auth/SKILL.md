@@ -396,7 +396,7 @@ type RateLimitResult = {
 // Methods: attempt(key): Promise<RateLimitResult>, reset(key): Promise<void>
 ```
 
-**MemoryRateLimitStore** characteristics: max 10,000 entries, 1-minute cleanup interval, resets on process restart, single-process only. **Use a persistent store (Redis/DB) in production.**
+**MemoryRateLimitStore** characteristics: max 10,000 entries (when full, evicts the fewest-attempt keys; before 2.2.2 it refused new keys), 1-minute cleanup interval, resets on process restart, single-process only. **Use a persistent store (Redis/DB) in production.**
 
 Custom store interface:
 

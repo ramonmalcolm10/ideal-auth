@@ -42,14 +42,28 @@ describe('MemoryRateLimitStore', () => {
     expect(count).toBe(1);
   });
 
-  it('rejects new keys when store is full of non-expired entries', async () => {
-    // Fill store to 10,000 capacity with non-expired entries
+  it('still accepts new keys when full of non-expired entries', async () => {
     for (let i = 0; i < 10_000; i++) {
       await store.increment(`fill-${i}`, 60_000);
     }
-    // New key should be rejected (returns MAX_ENTRIES as count)
-    const { count } = await store.increment('overflow-key', 60_000);
-    expect(count).toBe(10_000);
+    expect((await store.increment('new-user', 60_000)).count).toBe(1);
+    expect((await store.increment('new-user', 60_000)).count).toBe(2);
+  });
+
+  it('flooding with one-off keys does not clear a limited key', async () => {
+    for (let i = 0; i < 6; i++) await store.increment('victim', 60_000);
+    for (let i = 0; i < 25_000; i++) {
+      await store.increment(`flood-${i}`, 60_000);
+    }
+    expect((await store.increment('victim', 60_000)).count).toBe(7);
+  });
+
+  it('never holds more than 10,000 entries', async () => {
+    for (let i = 0; i < 25_000; i++) {
+      await store.increment(`flood-${i}`, 60_000);
+    }
+    const { size } = (store as unknown as { store: Map<string, unknown> }).store;
+    expect(size).toBeLessThanOrEqual(10_000);
   });
 });
 
